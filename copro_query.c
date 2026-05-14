@@ -35,6 +35,10 @@ typedef struct {
                                *   BL      cmd=0x04 (response) */
     uint8_t  want_orig_cmd;   /* cmd den wir gefragt haben — Diagnostik-Field,
                                * Reply enthält ihn nicht direkt. */
+    size_t   want_data_len;   /* Wenn >0: data (payload nach cmd+status) muss
+                               * exakt diese Länge haben.  Schützt vor stale
+                               * cnt-collision wenn boot_to_app's COMMON_IDENTIFY-
+                               * reply die cnt=0 belegt. 0 = keine Längen-Check. */
 
     /* Ergebnis-Buffer */
     uint8_t *out;
@@ -74,6 +78,11 @@ static void cq_on_frame(void *ctx, uint8_t dst, uint8_t cnt,
     if (cnt != m->want_cnt) return;
     if (plen < 2) return;
     if (p[0] != m->want_resp_cmd) return;
+    /* Strict data-length check: wenn caller want_data_len > 0 setzt, muss
+     * (plen - 2) genau diesem Wert entsprechen.  Schützt vor stale-frame-
+     * collision (boot_to_app's COMMON_IDENTIFY-reply hat cnt=0 dst=0xfe
+     * cmd=0x05 wie SGTIN-reply — Unterscheidung NUR über Data-Länge). */
+    if (m->want_data_len > 0 && (plen - 2) != m->want_data_len) return;
 
     /* status-byte ist payload[1].  Wir verlangen ACK=0x01. */
     m->got_status = p[1];
@@ -154,9 +163,23 @@ static int cq_send_dataless(int fd, uint8_t dst, uint8_t cnt, uint8_t cmd)
 /* Generischer Probe-mit-Retry.  Sendet ein dataless-Command an dst+cmd,
  * wartet auf ein Reply mit cmd=resp_cmd in payload[0] und passendem cnt-byte.
  * Schreibt nach out (max out_cap), liefert echte Datenlänge in *out_len_p. */
+static int cq_probe_ex(int fd, uint8_t dst, uint8_t cmd, uint8_t resp_cmd,
+                       size_t want_data_len,
+                       uint8_t *out, size_t out_cap, size_t *out_len_p,
+                       int timeout_ms, const char *label);
+
 static int cq_probe(int fd, uint8_t dst, uint8_t cmd, uint8_t resp_cmd,
                     uint8_t *out, size_t out_cap, size_t *out_len_p,
                     int timeout_ms, const char *label)
+{
+    return cq_probe_ex(fd, dst, cmd, resp_cmd, 0,
+                       out, out_cap, out_len_p, timeout_ms, label);
+}
+
+static int cq_probe_ex(int fd, uint8_t dst, uint8_t cmd, uint8_t resp_cmd,
+                       size_t want_data_len,
+                       uint8_t *out, size_t out_cap, size_t *out_len_p,
+                       int timeout_ms, const char *label)
 {
     /* Drain altem Krimskrams (Push-Frames nach boot_to_app, vorherige
      * Probe-Replies noch unterwegs). */
@@ -175,6 +198,7 @@ static int cq_probe(int fd, uint8_t dst, uint8_t cmd, uint8_t resp_cmd,
         .want_dst       = dst,
         .want_resp_cmd  = resp_cmd,
         .want_orig_cmd  = cmd,
+        .want_data_len  = want_data_len,
         .out            = out,
         .out_cap        = out_cap,
     };
@@ -292,12 +316,15 @@ int copro_query_sgtin(int fd, uint8_t sgtin_out[12], int timeout_ms)
 
     uint8_t buf[16];
     size_t  data_len = 0;
-    /* Common-Subsystem cmd=0x04 getSGTIN, reply cmd=0x05 + 12 bytes. */
-    int rc = cq_probe(fd, HMU_DST_COMMON, 0x04, 0x05,
-                      buf, sizeof(buf), &data_len, timeout_ms, "SGTIN");
+    /* Common-Subsystem cmd=0x04 getSGTIN, reply cmd=0x05 + EXAKT 12 bytes.
+     * want_data_len=12 ist Pflicht — sonst matched eine stale COMMON_IDENTIFY-
+     * reply (cnt=0 cmd=0x05, aber 13 byte data="DualCoPro_App") als SGTIN
+     * und wir landen mit "DualCoPro_Ap"-bytes als probed_sgtin (Bug 2026-05-14). */
+    int rc = cq_probe_ex(fd, HMU_DST_COMMON, 0x04, 0x05, 12,
+                         buf, sizeof(buf), &data_len, timeout_ms, "SGTIN");
     if (rc < 0) return -1;
 
-    if (data_len < 12) {
+    if (data_len != 12) {
         fprintf(stderr, "COPRO_QUERY[SGTIN]: erwartete 12 bytes, bekam %zu\n",
                 data_len);
         return -1;

@@ -452,6 +452,16 @@ int main(int argc, char *argv[])
     bridge_state_t bridge;
     bridge_init(&bridge);
 
+    /* Stale-config-cleanup: alte bmcd-config.json aus VORHERIGEM Start
+     * löschen, BEVOR confgen_emit (nach erfolgreichem Probe) eine neue
+     * schreibt.  Sonst zeigt das Frontend nach Transport-Wechsel
+     * weiterhin die Modul-Daten der vorigen Backend-Identität — selbst
+     * wenn der neue Transport (z.B. nicht-resolvbares mDNS-Ziel) gar
+     * nicht öffnet. */
+    if (unlink("/var/run/bmcd-config.json") == 0) {
+        fprintf(stderr, "CONC: removed stale /var/run/bmcd-config.json\n");
+    }
+
     /* Backend-Specification — exakt eins. */
     char     be_path[128]  = {0};
     int      be_is_tcp     = 0;
