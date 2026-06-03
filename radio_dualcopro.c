@@ -35,6 +35,7 @@
 #include "backend.h"
 #include "frame.h"
 #include "hardware.h"
+#include "io_write.h"
 #include "transport.h"
 
 #include <stdio.h>
@@ -192,7 +193,7 @@ static int boot_send_get_app(int fd, uint8_t cnt)
     uint8_t pl[1] = { 0x00 };
     int n = hmu_frame_encode(HMU_DST_OS, cnt, pl, sizeof(pl), enc, sizeof(enc));
     if (n < 0) return -1;
-    return write(fd, enc, n) == n ? 0 : -1;
+    return io_write_all(fd, enc, (size_t)n, 2000);
 }
 
 static int boot_send_common_identify(int fd, uint8_t cnt)
@@ -201,7 +202,7 @@ static int boot_send_common_identify(int fd, uint8_t cnt)
     uint8_t pl[1] = { 0x01 };
     int n = hmu_frame_encode(HMU_DST_COMMON, cnt, pl, sizeof(pl), enc, sizeof(enc));
     if (n < 0) return -1;
-    return write(fd, enc, n) == n ? 0 : -1;
+    return io_write_all(fd, enc, (size_t)n, 2000);
 }
 
 static int boot_send_change_app(int fd, uint8_t cnt, uint8_t dst)
@@ -216,7 +217,7 @@ static int boot_send_change_app(int fd, uint8_t cnt, uint8_t dst)
     uint8_t pl[1] = { 0x03 };
     int n = hmu_frame_encode(dst, cnt, pl, sizeof(pl), enc, sizeof(enc));
     if (n < 0) return -1;
-    return write(fd, enc, n) == n ? 0 : -1;
+    return io_write_all(fd, enc, (size_t)n, 2000);
 }
 
 /* Timing-Werte mit Headroom für entfernte UART-Pfade (cp210x mit USB-

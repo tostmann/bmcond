@@ -170,6 +170,36 @@ static int emit_rfd_conf(const confgen_input_t *in)
 
 /* ─── /var/run/bmcd-config.json (bmcd's eigene Wahrheit) ──────────────── */
 
+/* Escape a string for embedding as a JSON string value (RFC 8259): ", \,
+ * and control chars (<0x20).  Untrusted module-derived fields — above all
+ * app_tag, which radio_dualcopro.c copies verbatim from the identify/boot
+ * frame payload bytes — MUST pass through this before snprintf.  Otherwise a
+ * faulty/hostile radio module returning a tag containing a quote, backslash
+ * or newline corrupts /var/run/bmcd-config.json, which is then served
+ * verbatim by /api/status and cJSON_Parse'd by /api/effective (a single bad
+ * byte there silently drops the entire backend snapshot for every client). */
+static const char *json_esc_cg(const char *in, char *out, size_t out_cap)
+{
+    size_t o = 0;
+    if (out_cap == 0) return out;
+    for (const char *p = in ? in : ""; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (o + 7 >= out_cap) break;   /* room for longest expansion \uXXXX + NUL */
+        switch (c) {
+        case '"':  out[o++] = '\\'; out[o++] = '"';  break;
+        case '\\': out[o++] = '\\'; out[o++] = '\\'; break;
+        case '\n': out[o++] = '\\'; out[o++] = 'n';  break;
+        case '\r': out[o++] = '\\'; out[o++] = 'r';  break;
+        case '\t': out[o++] = '\\'; out[o++] = 't';  break;
+        default:
+            if (c < 0x20) o += (size_t)snprintf(out + o, out_cap - o, "\\u%04x", c);
+            else          out[o++] = (char)c;
+        }
+    }
+    out[o] = 0;
+    return out;
+}
+
 static int emit_bmcd_json(const confgen_input_t *in)
 {
     const char *path = in->path_bmcd_json
@@ -180,13 +210,21 @@ static int emit_bmcd_json(const confgen_input_t *in)
     struct tm tm; localtime_r(&now, &tm);
     char ts[32]; strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%S%z", &tm);
 
+    /* Each snprintf is followed by a truncation guard: the guard guarantees
+     * n < sizeof(buf) before the next `sizeof(buf) - n`, so the size_t
+     * subtraction can never underflow (the classic snprintf-accumulation
+     * overflow).  On overflow we abort rather than write a truncated file. */
     n += snprintf(buf + n, sizeof(buf) - n,
         "{\n"
         "  \"generated_at\": \"%s\",\n"
         "  \"generator\": \"bmcd-confgen\",\n"
         "  \"backends\": [\n", ts);
+    if (n < 0 || (size_t)n >= sizeof(buf)) goto overflow;
+
     for (int i = 0; i < in->n_backends; ++i) {
         const confgen_backend_t *b = &in->backends[i];
+        char e_name[96], e_hw[192], e_tp[768], e_app[192],
+             e_serial[160], e_sgtin[192], e_baddr[96], e_haddr[96];
         n += snprintf(buf + n, sizeof(buf) - n,
             "    { \"idx\": %d, \"name\": \"%s\", \"hw_kind\": \"%s\","
             " \"transport\": \"%s\", \"app_tag\": \"%s\","
@@ -194,24 +232,36 @@ static int emit_bmcd_json(const confgen_input_t *in)
             " \"serial\": \"%s\", \"sgtin\": \"%s\","
             " \"bidcos_addr\": \"%s\", \"hmip_addr\": \"%s\","
             " \"dual_stack\": %s }%s\n",
-            i, b->name, b->hw_kind, b->transport_path, b->app_tag,
+            i,
+            json_esc_cg(b->name, e_name, sizeof(e_name)),
+            json_esc_cg(b->hw_kind, e_hw, sizeof(e_hw)),
+            json_esc_cg(b->transport_path, e_tp, sizeof(e_tp)),
+            json_esc_cg(b->app_tag, e_app, sizeof(e_app)),
             b->firmware[0], b->firmware[1], b->firmware[2],
-            b->serial, b->sgtin, b->bidcos_address, b->hmip_address,
+            json_esc_cg(b->serial, e_serial, sizeof(e_serial)),
+            json_esc_cg(b->sgtin, e_sgtin, sizeof(e_sgtin)),
+            json_esc_cg(b->bidcos_address, e_baddr, sizeof(e_baddr)),
+            json_esc_cg(b->hmip_address, e_haddr, sizeof(e_haddr)),
             b->dual_stack ? "true" : "false",
             (i + 1 < in->n_backends) ? "," : "");
+        if (n < 0 || (size_t)n >= sizeof(buf)) goto overflow;
     }
     n += snprintf(buf + n, sizeof(buf) - n,
         "  ],\n"
         "  \"endpoints\": [\n");
+    if (n < 0 || (size_t)n >= sizeof(buf)) goto overflow;
+
     int ep_emitted = 0;
     for (int i = 0; i < in->n_backends; ++i) {
         const confgen_backend_t *b = &in->backends[i];
+        char e_tgt[768];
         if (b->bidcos_comport[0]) {
             n += snprintf(buf + n, sizeof(buf) - n,
                 "%s    { \"role\": \"bidcos\", \"target\": \"%s\","
                 " \"backend_idx\": %d }",
                 ep_emitted > 0 ? ",\n" : "",
-                b->bidcos_comport, i);
+                json_esc_cg(b->bidcos_comport, e_tgt, sizeof(e_tgt)), i);
+            if (n < 0 || (size_t)n >= sizeof(buf)) goto overflow;
             ep_emitted++;
         }
         if (b->hmip_comport[0]) {
@@ -219,11 +269,13 @@ static int emit_bmcd_json(const confgen_input_t *in)
                 "%s    { \"role\": \"hmip\", \"target\": \"%s\","
                 " \"backend_idx\": %d }",
                 ep_emitted > 0 ? ",\n" : "",
-                b->hmip_comport, i);
+                json_esc_cg(b->hmip_comport, e_tgt, sizeof(e_tgt)), i);
+            if (n < 0 || (size_t)n >= sizeof(buf)) goto overflow;
             ep_emitted++;
         }
     }
     n += snprintf(buf + n, sizeof(buf) - n, "\n  ]\n}\n");
+    if (n < 0 || (size_t)n >= sizeof(buf)) goto overflow;
 
     if (in->dry_run) {
         fprintf(stderr, "CONFGEN: dry-run %s (%d bytes)\n", path, n);
@@ -235,6 +287,12 @@ static int emit_bmcd_json(const confgen_input_t *in)
     }
     fprintf(stderr, "CONFGEN: wrote %s\n", path);
     return 0;
+
+overflow:
+    fprintf(stderr,
+        "CONFGEN: bmcd-config.json would exceed %zu bytes — aborting "
+        "(too many / over-long backend fields)\n", sizeof(buf));
+    return -1;
 }
 
 int confgen_emit(const confgen_input_t *in)

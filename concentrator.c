@@ -54,6 +54,7 @@
 #include "copro_query.h"
 #include "eq3_image.h"
 #include "hardware.h"
+#include "io_write.h"
 #include "radio_dualcopro.h"
 #include "radio_id.h"
 #include "transport.h"
@@ -222,6 +223,40 @@ static void run_inline_flash(struct transport *t)
     }
 }
 
+/* ─── frame capture (env BMCOND_CAPTURE_FILE) ─────────────────────────
+ * Optional copro-wire tap: dumps every raw byte chunk crossing the shim
+ * with a monotonic-ms timestamp + direction.  TX = multimacd→EFM32 (host
+ * commands), RX = EFM32→multimacd (copro replies/events).  FULL bytes, no
+ * truncation — an offline HMU reassembler turns the log into frames.
+ * Zero behaviour change / overhead unless BMCOND_CAPTURE_FILE is set.
+ * Line format:  "<mono_ms> <TX|RX> <hexbytes>\n".
+ */
+static FILE *g_cap = NULL;
+static void cap_open(void)
+{
+    const char *p = getenv("BMCOND_CAPTURE_FILE");
+    if (!p || !p[0]) return;
+    g_cap = fopen(p, "a");
+    if (g_cap) {
+        setvbuf(g_cap, NULL, _IOLBF, 0);
+        fprintf(stderr, "shim: CAPTURE → %s\n", p);
+    } else {
+        fprintf(stderr, "shim: CAPTURE open %s failed: %s\n", p, strerror(errno));
+    }
+}
+static void cap_dump(const char *dir, const uint8_t *b, ssize_t n)
+{
+    if (!g_cap || n <= 0) return;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned long long ms = (unsigned long long)ts.tv_sec * 1000ull
+                          + (unsigned long long)ts.tv_nsec / 1000000ull;
+    fprintf(g_cap, "%llu %s ", ms, dir);
+    for (ssize_t k = 0; k < n; ++k) fprintf(g_cap, "%02x", b[k]);
+    fputc('\n', g_cap);
+    fflush(g_cap);
+}
+
 /* ─── run_raw_uart_shim — byte-pump zwischen Transport und PTY-master ──
  *
  * Multimacd öffnet die PTY-slave-Seite (über `link_path`-symlink) als
@@ -269,6 +304,8 @@ static int run_raw_uart_shim(struct transport *t, const char *link_path, int ver
             (link_path && link_path[0]) ? link_path : "",
             t->target, t->label);
 
+    cap_open();
+
     uint8_t buf[2048];
     uint64_t tx_bytes = 0, rx_bytes = 0;
     while (!g_stop) {
@@ -285,6 +322,15 @@ static int run_raw_uart_shim(struct transport *t, const char *link_path, int ver
             pthread_mutex_lock(&g_flash_mu);
             pthread_cond_broadcast(&g_flash_done_cv);
             pthread_mutex_unlock(&g_flash_mu);
+            /* If the flash left the transport closed (re-open failed mid-flash,
+             * e.g. the USB device dropped during the reset pulse), recover it
+             * here.  Otherwise the select() below never watches t->fd again
+             * and every multimacd command is read-and-discarded forever — the
+             * whole bridge wedges until external restart. */
+            if (t->fd < 0) {
+                fprintf(stderr, "shim: transport down after inline-flash — reconnecting\n");
+                if (transport_reconnect(t) < 0) break;  /* only returns <0 on g_stop */
+            }
         }
 
         fd_set rfds;
@@ -305,11 +351,15 @@ static int run_raw_uart_shim(struct transport *t, const char *link_path, int ver
         if (t->fd >= 0 && FD_ISSET(t->fd, &rfds)) {
             ssize_t n = read(t->fd, buf, sizeof(buf));
             if (n > 0) {
-                ssize_t w = write(master_fd, buf, (size_t)n);
-                if (w < 0 && errno != EAGAIN) {
-                    fprintf(stderr, "shim: pty write: %s\n", strerror(errno));
-                }
-                rx_bytes += (uint64_t)n;
+                /* Full write with bounded back-pressure: a single write() to
+                 * the non-blocking PTY master silently truncates the EFM32→
+                 * multimacd stream on EAGAIN/short-write. */
+                if (io_write_all(master_fd, buf, (size_t)n, 2000) < 0)
+                    fprintf(stderr, "shim: pty write (%zd bytes dropped): %s\n",
+                            n, strerror(errno));
+                else
+                    rx_bytes += (uint64_t)n;
+                cap_dump("RX", buf, n);
                 if (verbose > 1) {
                     fprintf(stderr, "shim: rx %zd:", n);
                     for (ssize_t k = 0; k < n && k < 64; ++k)
@@ -331,11 +381,16 @@ static int run_raw_uart_shim(struct transport *t, const char *link_path, int ver
         if (FD_ISSET(master_fd, &rfds)) {
             ssize_t n = read(master_fd, buf, sizeof(buf));
             if (n > 0 && t->fd >= 0) {
-                ssize_t w = write(t->fd, buf, (size_t)n);
-                if (w < 0) {
-                    fprintf(stderr, "shim: transport write: %s\n", strerror(errno));
-                }
-                tx_bytes += (uint64_t)n;
+                /* Full write with bounded back-pressure: a single write() to
+                 * a non-blocking transport (USB/TCP/UART) silently drops the
+                 * tail of a multimacd command frame on EAGAIN/short-write.
+                 * ETH's fd is blocking → fast path, back-pressure preserved. */
+                if (io_write_all(t->fd, buf, (size_t)n, 2000) < 0)
+                    fprintf(stderr, "shim: transport write (%zd bytes dropped): %s\n",
+                            n, strerror(errno));
+                else
+                    tx_bytes += (uint64_t)n;
+                cap_dump("TX", buf, n);
                 if (verbose > 1) {
                     fprintf(stderr, "shim: tx %zd:", n);
                     for (ssize_t k = 0; k < n && k < 64; ++k)
@@ -351,6 +406,7 @@ static int run_raw_uart_shim(struct transport *t, const char *link_path, int ver
 
     fprintf(stderr, "shim: stop — tx=%llu rx=%llu\n",
             (unsigned long long)tx_bytes, (unsigned long long)rx_bytes);
+    if (g_cap) { fclose(g_cap); g_cap = NULL; }
     close(master_fd);
     if (link_path && link_path[0]) unlink(link_path);
     return 0;

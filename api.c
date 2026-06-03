@@ -124,8 +124,25 @@ int api_init(const struct api_context *ctx)
 
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_ANY);
     sa.sin_port = htons((uint16_t)port);
+    /* Bind address: default 0.0.0.0 (back-compat — both the HAOS AddOn ingress
+     * and the standalone host-network setup reach :9126 from off-host).  Set
+     * BMCOND_API_BIND=127.0.0.1 to restrict the API to loopback.  SECURITY:
+     * the state-changing endpoints (POST /api/reload → SIGTERM self, POST
+     * /api/firmware/flash, POST /api/config, PUT/DELETE /api/sources) are
+     * UNAUTHENTICATED — when :9126 is reachable beyond a trusted reverse
+     * proxy, set this to loopback. */
+    const char *bind_addr = getenv("BMCOND_API_BIND");
+    if (bind_addr && *bind_addr) {
+        if (inet_pton(AF_INET, bind_addr, &sa.sin_addr) != 1) {
+            fprintf(stderr,
+                    "api: invalid BMCOND_API_BIND '%s' — using 0.0.0.0\n", bind_addr);
+            sa.sin_addr.s_addr = htonl(INADDR_ANY);
+            bind_addr = NULL;
+        }
+    } else {
+        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         fprintf(stderr, "api: bind(:%d) failed: %s\n", port, strerror(errno));
         close(fd); return -1;
@@ -154,7 +171,8 @@ int api_init(const struct api_context *ctx)
         }
     }
 
-    fprintf(stderr, "API: listening on 0.0.0.0:%d\n", port);
+    fprintf(stderr, "API: listening on %s:%d\n",
+            (bind_addr && *bind_addr) ? bind_addr : "0.0.0.0", port);
 
     /* Background-Accept-Thread: macht die JSON-API unabhängig vom Main-Loop.
      * Ohne diesen Thread würde die API tot bleiben solange der main thread

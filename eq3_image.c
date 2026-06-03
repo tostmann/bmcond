@@ -189,6 +189,24 @@ int eq3_image_load(const char *path, eq3_image_t *out)
         }
         if (payload_len == 0) break;
 
+        /* Bounds guard: cap_frames is sized from the FIRST chunk's LEN, but
+         * this loop advances per each chunk's OWN LEN.  A malformed/hostile
+         * .eq3 (large first LEN → small cap_frames, then a run of minimal
+         * chunks) would otherwise write past frames[] = heap overflow,
+         * reachable via the unauthenticated POST /api/firmware/flash path.
+         * A well-formed image (all chunks == chunk_size except a shorter
+         * last one) always stays below cap_frames, so hitting this means the
+         * file's chunk lengths are inconsistent with its declared chunk_size
+         * — reject it. */
+        if (n_frames >= cap_frames) {
+            fprintf(stderr,
+                "eq3_image_load: frame count exceeds expected cap %zu "
+                "(chunk_size=%u) — file malformed/inconsistent at pos %zu\n",
+                cap_frames, (unsigned)chunk_size, pos);
+            for (size_t i = 0; i < n_frames; ++i) free(frames[i].bytes);
+            free(frames); free(bytes); errno = EINVAL; return -1;
+        }
+
         eq3_frame_t *fr = &frames[n_frames++];
         fr->bytes = malloc(payload_len);
         if (!fr->bytes) {

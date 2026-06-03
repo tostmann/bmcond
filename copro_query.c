@@ -10,6 +10,7 @@
 #include "copro_query.h"
 #include "eq3_image.h"
 #include "frame.h"
+#include "io_write.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -157,7 +158,7 @@ static int cq_send_dataless(int fd, uint8_t dst, uint8_t cnt, uint8_t cmd)
     uint8_t pl[1] = { cmd };
     int n = hmu_frame_encode(dst, cnt, pl, sizeof(pl), enc, sizeof(enc));
     if (n < 0) return -1;
-    return write(fd, enc, n) == n ? 0 : -1;
+    return io_write_all(fd, enc, (size_t)n, 2000);
 }
 
 /* Generischer Probe-mit-Retry.  Sendet ein dataless-Command an dst+cmd,
@@ -327,6 +328,25 @@ int copro_query_sgtin(int fd, uint8_t sgtin_out[12], int timeout_ms)
     if (data_len != 12) {
         fprintf(stderr, "COPRO_QUERY[SGTIN]: erwartete 12 bytes, bekam %zu\n",
                 data_len);
+        return -1;
+    }
+    /* Content discriminator against a stale COMMON_IDENTIFY reply: the
+     * want_data_len==12 gate alone does NOT separate a real SGTIN from the
+     * app-mode identify tag "HMIP_TRX_App", which is exactly 12 ASCII bytes
+     * (the default HmIP-RFUSB target — boot helper's local cnt and our static
+     * g_seq_common both start at 0, so a late boot IDENTIFY reply can match
+     * cnt too).  A real SGTIN is GS1 SGTIN-96 binary and always carries non-
+     * printable bytes; an all-printable-ASCII 12-byte payload is a tag, not
+     * an SGTIN — reject it. */
+    int all_printable = 1;
+    for (int i = 0; i < 12; ++i) {
+        if (buf[i] < 0x20 || buf[i] > 0x7e) { all_printable = 0; break; }
+    }
+    if (all_printable) {
+        fprintf(stderr,
+                "COPRO_QUERY[SGTIN]: 12-byte payload is all-ASCII ('%.12s') — "
+                "looks like a stale IDENTIFY tag, rejecting\n", (const char *)buf);
+        errno = EBADMSG;
         return -1;
     }
     memcpy(sgtin_out, buf, 12);
@@ -632,7 +652,7 @@ static int cq_send_bootloader_update(int fd, uint8_t cnt,
     uint8_t enc[HMU_MAX_FRAME_ESC];
     int n = hmu_frame_encode(HMU_DST_OS, cnt, buf, len + 1, enc, sizeof(enc));
     if (n < 0) return -1;
-    return write(fd, enc, n) == n ? 0 : -1;
+    return io_write_all(fd, enc, (size_t)n, 2000);
 }
 
 int copro_send_update_frame(int fd, const uint8_t *frame_bytes, size_t len,
