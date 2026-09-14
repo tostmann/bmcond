@@ -362,8 +362,9 @@ int copro_query_app_version(int fd, uint8_t version_out[3], int timeout_ms)
     size_t  data_len = 0;
     /* TRXAdapter (dst=0x01 = HMU_DST_APP): cmd=0x02 getVersion,
      * reply cmd=0x04. Daten-Länge: 3 bytes (single version) oder
-     * 9 bytes (3 versionen × 3 bytes — app, hw, ?).  Wir nehmen die
-     * ersten 3.  RE-Quelle: TRXAdapter.parsResponseData case 2. */
+     * 9 bytes (3 versionen × 3 bytes — Application, Bootloader, HMOS).
+     * Wir nehmen die ersten 3.  RE-Quelle: TRXAdapter.parsResponseData
+     * case 2. */
     int rc = cq_probe(fd, HMU_DST_APP, 0x02, 0x04,
                       buf, sizeof(buf), &data_len, timeout_ms, "APP_VERSION");
     if (rc < 0) return -1;
@@ -415,6 +416,21 @@ const char *copro_hw_type_name(copro_hw_type_t type, const char *sgtin_hex)
     case COPRO_HW_NONE:            return "(none)";
     default:                       return "(unknown)";
     }
+}
+
+const char *copro_fw_dir_for_hw_kind(const char *hw_kind)
+{
+    static const struct { const char *kind; const char *dir; } map[] = {
+        { "HMIP-RFUSB",     "/firmware/HmIP-RFUSB" },
+        { "HMIP-RFUSB-TK",  "/firmware/HmIP-RFUSB" },  /* same dir, TK-Variante */
+        { "RPI-RF-MOD",     "/firmware/RPI-RF-MOD" },
+        { "HM-MOD-RPI-PCB", "/firmware/HM-MOD-UART" },
+    };
+    if (!hw_kind || !*hw_kind) return NULL;
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); ++i) {
+        if (strcmp(hw_kind, map[i].kind) == 0) return map[i].dir;
+    }
+    return NULL;
 }
 
 int copro_query_bl_version(int fd, uint8_t version_out[3], int timeout_ms)
@@ -483,22 +499,32 @@ static void cq_identify_on_frame(void *ctx, uint8_t dst, uint8_t cnt,
     (void)cnt;
     cq_identify_state_t *st = ctx;
     if (st->got) return;
-    if (dst != HMU_DST_COMMON) return;
     if (plen < 2) return;
 
     const uint8_t *tag_p = NULL;
     size_t taglen = 0;
 
-    /* Identify-Push (vom Modul nach Reboot): cmd=0x00 + Tag */
-    if (p[0] == 0x00) {
-        tag_p = p + 1; taglen = plen - 1;
+    if (dst == HMU_DST_COMMON) {
+        /* Identify-Push (vom Modul nach Reboot): cmd=0x00 + Tag */
+        if (p[0] == 0x00) {
+            tag_p = p + 1; taglen = plen - 1;
+        }
+        /* IDENTIFY-Reply auf manuelle Anfrage: cmd=0x05 status=0x01 + Tag */
+        else if (p[0] == 0x05 && plen >= 3 && p[1] == 0x01) {
+            tag_p = p + 2; taglen = plen - 2;
+        }
+    } else if (dst == HMU_DST_OS) {
+        /* Co_CPU-Bootloader meldet sich auf dem OS-Layer — auch nach einem
+         * COMMON-StartBootloader aus DualCoPro_App (HM-MOD-RPI-PCB-Familie):
+         *   Push:  cmd=0x00 + Tag
+         *   Reply: cmd=0x04 info=0x02 + Tag */
+        if (p[0] == 0x00) {
+            tag_p = p + 1; taglen = plen - 1;
+        } else if (p[0] == 0x04 && plen >= 3 && p[1] == 0x02) {
+            tag_p = p + 2; taglen = plen - 2;
+        }
     }
-    /* IDENTIFY-Reply auf manuelle Anfrage: cmd=0x05 status=0x01 + Tag */
-    else if (p[0] == 0x05 && plen >= 3 && p[1] == 0x01) {
-        tag_p = p + 2; taglen = plen - 2;
-    } else {
-        return;
-    }
+    if (!tag_p || taglen == 0) return;
 
     if (taglen >= sizeof(st->tag)) taglen = sizeof(st->tag) - 1;
     memcpy(st->tag, tag_p, taglen);
@@ -548,21 +574,24 @@ static int cq_wait_identify(int fd, cq_identify_state_t *st, int timeout_ms)
  * target_mode wird gegen den Push-Tag verifiziert. */
 static int cq_switch_mode(int fd, uint8_t cmd, copro_mode_t target,
                           char *tag_out, size_t cap, int timeout_ms,
-                          const char *label)
+                          const char *label, int skip_probe)
 {
-    /* 1. Identify-Probe: bereits am Ziel? */
-    char current_tag[32] = {0};
-    if (copro_query_identify(fd, current_tag, sizeof(current_tag),
-                             COPRO_QUERY_DEFAULT_TIMEOUT_MS) < 0) {
-        fprintf(stderr, "COPRO[%s]: identify-Probe fehlgeschlagen\n", label);
-        return -1;
-    }
-    if (copro_classify_tag(current_tag) == target) {
-        fprintf(stderr, "COPRO[%s]: bereits in '%s'\n", label, current_tag);
-        if (tag_out && cap > 0) {
-            snprintf(tag_out, cap, "%s", current_tag);
+    /* 1. Identify-Probe: bereits am Ziel?  skip_probe=1 sendet den
+     *    Switch-Befehl unbedingt (Neustart des Ziel-Modus). */
+    char current_tag[32] = "(not probed)";
+    if (!skip_probe) {
+        if (copro_query_identify(fd, current_tag, sizeof(current_tag),
+                                 COPRO_QUERY_DEFAULT_TIMEOUT_MS) < 0) {
+            fprintf(stderr, "COPRO[%s]: identify-Probe fehlgeschlagen\n", label);
+            return -1;
         }
-        return 0;
+        if (copro_classify_tag(current_tag) == target) {
+            fprintf(stderr, "COPRO[%s]: bereits in '%s'\n", label, current_tag);
+            if (tag_out && cap > 0) {
+                snprintf(tag_out, cap, "%s", current_tag);
+            }
+            return 0;
+        }
     }
 
     /* 2. Send Switch-Cmd (COMMON dataless), warte ACK */
@@ -580,6 +609,9 @@ static int cq_switch_mode(int fd, uint8_t cmd, copro_mode_t target,
     };
     hmu_decoder_t dec_ack;
     hmu_decoder_init(&dec_ack, cq_on_frame, &m);
+    cq_identify_state_t st = {0};
+    hmu_decoder_t dec_push;
+    hmu_decoder_init(&dec_push, cq_identify_on_frame, &st);
 
     if (cq_send_dataless(fd, HMU_DST_COMMON, cnt, cmd) < 0) {
         fprintf(stderr, "COPRO[%s]: TX failed\n", label);
@@ -588,18 +620,41 @@ static int cq_switch_mode(int fd, uint8_t cmd, copro_mode_t target,
     /* ACK kommt schnell (typ <100ms), aber wir geben 4000ms wie das eq-3-
      * Tool (TRXAdapterUpdater.StartBootloader).  Alternativ kommt direkt
      * der Identify-Push ohne separate ACK — manche FW-Versionen verhalten
-     * sich so.  In dem Fall springen wir direkt zu Step 3. */
+     * sich so.  Deshalb laufen beide Decoder parallel über denselben
+     * Byte-Strom: ein Push, der vor oder statt der ACK kommt, geht nicht
+     * verloren. */
     int ack_timeout = 4000;
-    int ack_rc = cq_wait_match(fd, &dec_ack, &m, ack_timeout);
+    int ack_rc = -1;
+    {
+        struct timeval deadline, now, tv;
+        gettimeofday(&deadline, NULL);
+        deadline.tv_sec += ack_timeout / 1000;
+        uint8_t buf[256];
+        while (!m.got && !st.got) {
+            gettimeofday(&now, NULL);
+            long us = (deadline.tv_sec - now.tv_sec) * 1000000L
+                    + (deadline.tv_usec - now.tv_usec);
+            if (us <= 0) break;
+            tv.tv_sec = us / 1000000; tv.tv_usec = us % 1000000;
+            fd_set rfds; FD_ZERO(&rfds); FD_SET(fd, &rfds);
+            int r = select(fd + 1, &rfds, NULL, NULL, &tv);
+            if (r < 0) { if (errno == EINTR) continue; break; }
+            if (r == 0) break;
+            ssize_t n = read(fd, buf, sizeof(buf));
+            if (n <= 0) { if (errno == EINTR || errno == EAGAIN) continue; break; }
+            hmu_decoder_feed(&dec_ack, buf, (size_t)n);
+            hmu_decoder_feed(&dec_push, buf, (size_t)n);
+        }
+        if (m.got) ack_rc = 0;
+    }
 
-    /* 3. Warte auf Identify-Push */
+    /* 3. Warte auf Identify-Push (falls er nicht schon mitkam) */
     int push_timeout = (timeout_ms > 0)
                      ? (timeout_ms - (ack_rc == 0 ? 100 : ack_timeout))
                      : (target == COPRO_MODE_BOOTLOADER ? 5000 : 9000);
     if (push_timeout < 1000) push_timeout = 1000;
 
-    cq_identify_state_t st = {0};
-    if (cq_wait_identify(fd, &st, push_timeout) < 0) {
+    if (!st.got && cq_wait_identify(fd, &st, push_timeout) < 0) {
         fprintf(stderr, "COPRO[%s]: kein Identify-Push nach %d ms\n",
                 label, push_timeout);
         return -1;
@@ -623,7 +678,15 @@ int copro_start_bootloader(int fd, char *new_tag_out, size_t cap, int timeout_ms
     if (fd < 0) { errno = EINVAL; return -1; }
     if (timeout_ms <= 0) timeout_ms = 9000;
     return cq_switch_mode(fd, 0x02, COPRO_MODE_BOOTLOADER,
-                          new_tag_out, cap, timeout_ms, "START_BL");
+                          new_tag_out, cap, timeout_ms, "START_BL", 0);
+}
+
+int copro_restart_bootloader(int fd, char *new_tag_out, size_t cap, int timeout_ms)
+{
+    if (fd < 0) { errno = EINVAL; return -1; }
+    if (timeout_ms <= 0) timeout_ms = 9000;
+    return cq_switch_mode(fd, 0x02, COPRO_MODE_BOOTLOADER,
+                          new_tag_out, cap, timeout_ms, "RESTART_BL", 1);
 }
 
 int copro_start_application(int fd, char *new_tag_out, size_t cap, int timeout_ms)
@@ -631,7 +694,7 @@ int copro_start_application(int fd, char *new_tag_out, size_t cap, int timeout_m
     if (fd < 0) { errno = EINVAL; return -1; }
     if (timeout_ms <= 0) timeout_ms = 13000;
     return cq_switch_mode(fd, 0x03, COPRO_MODE_APPLICATION,
-                          new_tag_out, cap, timeout_ms, "START_APP");
+                          new_tag_out, cap, timeout_ms, "START_APP", 0);
 }
 
 /* ───── Stage 2 Iter 3 — Flash-Pfad ───────────────────────────────────── */
@@ -789,15 +852,38 @@ copro_flash_result_t copro_flash_image(int fd,
          * Falls das fehlt, stelle hier g_seq_os++ als sync-skip. */
     }
 
-    /* 4. Send all frames. */
+    /* 4. Send all frames.  Scheitert schon Frame 0 und ist
+     * bl_retry_on_first_frame gesetzt, war das Modul vermutlich doch nicht
+     * im Bootloader: einmal in den BL wechseln und ab Frame 0 neu senden.
+     * Ein Fehler ab Frame 1 bricht dagegen sofort ab — dann läuft bereits
+     * ein Update und ein Neustart des Streams wäre nicht definiert. */
+    int bl_retried = 0;
     for (size_t i = 0; i < image->n_frames; ++i) {
         if (opts->on_progress)
             opts->on_progress(opts->progress_ctx, i, image->n_frames);
         if (copro_send_update_frame(fd, image->frames[i].bytes,
                                     image->frames[i].len, per_frame) < 0) {
+            if (i == 0 && opts->bl_retry_on_first_frame && !bl_retried) {
+                bl_retried = 1;
+                fprintf(stderr,
+                        "COPRO[FLASH]: frame 0 rejected — restart bootloader "
+                        "and resend from frame 0\n");
+                if (copro_restart_bootloader(fd, tag, sizeof(tag), 0) < 0) {
+                    put_err(err_msg, err_cap,
+                            "frame 0 failed and bootloader restart failed");
+                    return COPRO_FLASH_FAIL_BL_ENTER;
+                }
+                fprintf(stderr, "COPRO[FLASH]: entered BL '%s' (retry)\n", tag);
+                /* Settle wie eq3configcmd nach dem BL-Start (500 ms), Reste
+                 * des Reboots verwerfen. */
+                usleep(500 * 1000);
+                cq_drain(fd, 200);
+                i = (size_t)-1;   /* ++i → 0 */
+                continue;
+            }
             put_err(err_msg, err_cap,
-                    "frame %zu/%zu failed (ftyp=0x%02x)",
-                    i, image->n_frames, image->frames[i].ftyp_base);
+                    "frame %zu/%zu failed%s",
+                    i, image->n_frames, bl_retried ? " (after BL retry)" : "");
             return COPRO_FLASH_FAIL_FRAME;
         }
     }

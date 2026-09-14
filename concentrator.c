@@ -114,6 +114,10 @@ static char      g_flash_target_be[16];
 static int       g_flash_force = 0;
 static int       g_flash_status = 0;     /* 0=running 1=ok 2=skipped 4=fail */
 static char      g_flash_msg[160];
+/* hw_kind-Name ("HMIP-RFUSB", "RPI-RF-MOD", ...) aus der Start-Inventur;
+ * leer = unbekannt.  Das Inline-Flash-Gate erlaubt nur Images aus dem
+ * passenden copro_fw_dir_for_hw_kind()-Verzeichnis. */
+static char      g_fw_hw_kind[32];
 
 /* progress-callback fürs flash-job — log alle 8 frames + start/end */
 static void conc_flash_progress(void *ctx, size_t i, size_t n)
@@ -159,44 +163,170 @@ int bmcd_inline_flash_request(const char *image_path, const char *backend_name,
     return 3;                     /* TIMEOUT */
 }
 
+/* 1 wenn image_path direkt in dir liegt (dir/<datei>, kein Unterverzeichnis). */
+static int image_in_dir(const char *image_path, const char *dir)
+{
+    size_t dl = strlen(dir);
+    return strncmp(image_path, dir, dl) == 0 && image_path[dl] == '/'
+        && strchr(image_path + dl + 1, '/') == NULL;
+}
+
+/* Gate: Image muss direkt im Firmware-Verzeichnis der erkannten Hardware
+ * liegen (/firmware/<Familie>/<datei>.eq3).
+ *
+ * Ist die Hardware-Familie unbekannt (keine Copro-Inventur, z.B. HB-RF-USB,
+ * HB-RF-ETH oder ein Modul, das nicht mehr bootet — genau der Recovery-Fall),
+ * lässt force=true ein Image aus einem der bekannten Familien-Verzeichnisse
+ * zu — die Familienzuordnung liegt dann beim Aufrufer.
+ * Returns 0 = ok, -1 + msg. */
+static int flash_image_matches_hw(const char *image_path, int force,
+                                  char *msg, size_t cap)
+{
+    const char *dir = copro_fw_dir_for_hw_kind(g_fw_hw_kind);
+    if (dir) {
+        if (!image_in_dir(image_path, dir)) {
+            snprintf(msg, cap, "refused — image not in %s (hardware %s)",
+                     dir, g_fw_hw_kind);
+            return -1;
+        }
+        return 0;
+    }
+    static const char *const kinds[] = { "HMIP-RFUSB", "RPI-RF-MOD", "HM-MOD-RPI-PCB" };
+    int in_family_dir = 0;
+    for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
+        if (image_in_dir(image_path, copro_fw_dir_for_hw_kind(kinds[i]))) in_family_dir = 1;
+    }
+    if (!in_family_dir) {
+        snprintf(msg, cap, "refused — image not in a known module firmware directory");
+        return -1;
+    }
+    if (!force) {
+        snprintf(msg, cap, "refused — hardware kind unknown, image family cannot "
+                 "be verified (use force=true to flash anyway)");
+        return -1;
+    }
+    fprintf(stderr, "CONC: inline-flash WARN — hardware kind unknown, "
+            "flashing '%s' on force=true without family check\n", image_path);
+    return 0;
+}
+
+/* Nach einem Abbruch, bei dem der Transport schon neu geöffnet wurde (Reset-Puls
+ * bei FTDI/CP2102N/ETH → Modul evtl. im BL), das Modul in die Application
+ * zurückholen — multimacd erwartet sie weiterhin. */
+static void inline_flash_abort_to_app(struct transport *t)
+{
+    char tag[32] = {0};
+    int rc = radio_dualcopro_boot_to_app(t->fd, tag, sizeof(tag));
+    fprintf(stderr, "CONC: inline-flash abort — boot_back=%s tag='%s'\n",
+            rc == 0 ? "ok" : "FAIL", tag);
+}
+
 static void run_inline_flash(struct transport *t)
 {
     if (!t) {
         snprintf(g_flash_msg, sizeof(g_flash_msg), "transport NULL");
         g_flash_status = 4; return;
     }
-    fprintf(stderr, "CONC: inline-flash START image='%s' force=%d\n",
-            g_flash_path, g_flash_force);
+    fprintf(stderr, "CONC: inline-flash START image='%s' force=%d hw='%s'\n",
+            g_flash_path, g_flash_force, g_fw_hw_kind);
 
-    /* close + re-open → reset_pulse → BL */
-    transport_close(t);
-    if (transport_open(t) < 0) {
-        snprintf(g_flash_msg, sizeof(g_flash_msg),
-                 "transport_open after close failed: %s", strerror(errno));
+    /* 1. Host-seitige Prüfungen, bevor ein Byte ans Modul geht:
+     *    Image-Familie passt zur Hardware, Image vollständig + CRC ok. */
+    if (flash_image_matches_hw(g_flash_path, g_flash_force,
+                               g_flash_msg, sizeof(g_flash_msg)) < 0) {
         g_flash_status = 4;
         fprintf(stderr, "CONC: inline-flash FAIL — %s\n", g_flash_msg);
         return;
     }
-    usleep(500 * 1000);  /* settle */
-
     eq3_image_t img;
     if (eq3_image_load(g_flash_path, &img) < 0) {
         /* basename-style trim to keep msg buffer overflow-free. */
         const char *base = strrchr(g_flash_path, '/');
         base = base ? base + 1 : g_flash_path;
         snprintf(g_flash_msg, sizeof(g_flash_msg),
-                 "eq3_image_load(%.100s) failed", base);
+                 "eq3_image_load(%.100s) failed: %s", base, strerror(errno));
         g_flash_status = 4;
         fprintf(stderr, "CONC: inline-flash FAIL — %s\n", g_flash_msg);
         return;
     }
     fprintf(stderr, "CONC: inline-flash %zu chunks (chunk_size=%u)\n",
             img.n_frames, img.chunk_size);
+
+    /* 2. close + re-open (Transports mit Reset-Pin: Puls → Modul im BL;
+     *    HmIP-RFUSB: kein Reset, Modul bleibt wo es war). */
+    transport_close(t);
+    if (transport_open(t) < 0) {
+        snprintf(g_flash_msg, sizeof(g_flash_msg),
+                 "transport_open after close failed: %s", strerror(errno));
+        g_flash_status = 4;
+        fprintf(stderr, "CONC: inline-flash FAIL — %s\n", g_flash_msg);
+        eq3_image_free(&img);
+        return;
+    }
+    usleep(500 * 1000);  /* settle */
+
+    /* 3. Modul identifizieren statt den Zustand anzunehmen. */
+    char cur_tag[32] = {0};
+    if (copro_query_identify(t->fd, cur_tag, sizeof(cur_tag), 0) < 0) {
+        snprintf(g_flash_msg, sizeof(g_flash_msg),
+                 "refused — module did not answer identify");
+        g_flash_status = 4;
+        fprintf(stderr, "CONC: inline-flash FAIL — %s\n", g_flash_msg);
+        eq3_image_free(&img);
+        inline_flash_abort_to_app(t);
+        return;
+    }
+    copro_mode_t mode = copro_classify_tag(cur_tag);
+    fprintf(stderr, "CONC: inline-flash module identifies as '%s' (%s)\n",
+            cur_tag, mode == COPRO_MODE_BOOTLOADER ? "bootloader"
+                   : mode == COPRO_MODE_APPLICATION ? "application" : "unknown");
+    if (mode == COPRO_MODE_UNKNOWN || strcmp(cur_tag, "Co_CPU_App") == 0) {
+        /* Co_CPU_App bräuchte den SYSTEM-Layer-Umschalter (0x00/0x03), den
+         * dieser Pfad nicht implementiert. */
+        snprintf(g_flash_msg, sizeof(g_flash_msg),
+                 "refused — unsupported module state '%.31s' for inline flash", cur_tag);
+        g_flash_status = 4;
+        fprintf(stderr, "CONC: inline-flash FAIL — %s\n", g_flash_msg);
+        eq3_image_free(&img);
+        inline_flash_abort_to_app(t);
+        return;
+    }
+
+    /* 4. Application: Version prüfen (nur hier lesbar), dann in den BL. */
+    if (mode == COPRO_MODE_APPLICATION) {
+        uint8_t cur_v[3] = {0};
+        if (!g_flash_force && img.version_known
+            && copro_query_app_version(t->fd, cur_v, 0) == 0
+            && memcmp(cur_v, img.expected_version, 3) == 0) {
+            fprintf(stderr, "CONC: inline-flash current %u.%u.%u == image, skip\n",
+                    cur_v[0], cur_v[1], cur_v[2]);
+            eq3_image_free(&img);
+            snprintf(g_flash_msg, sizeof(g_flash_msg),
+                     "skipped — version match (use force=true to override)");
+            g_flash_status = 2;
+            return;
+        }
+        char bl_tag[32] = {0};
+        if (copro_start_bootloader(t->fd, bl_tag, sizeof(bl_tag), 0) < 0) {
+            snprintf(g_flash_msg, sizeof(g_flash_msg),
+                     "FAIL_BL_ENTER — start_bootloader from '%.31s' failed", cur_tag);
+            g_flash_status = 4;
+            fprintf(stderr, "CONC: inline-flash FAIL — %s\n", g_flash_msg);
+            eq3_image_free(&img);
+            inline_flash_abort_to_app(t);
+            return;
+        }
+        fprintf(stderr, "CONC: inline-flash entered BL '%s'\n", bl_tag);
+    }
+
+    /* 5. Flash — Modul steht jetzt im BL.  Versionscheck ist erledigt (bzw.
+     *    im BL nicht möglich), deshalb force_overwrite. */
     copro_flash_opts_t opts = {
-        .force_overwrite = g_flash_force,
+        .force_overwrite = 1,
         .per_frame_timeout_ms = 4000,
         .assume_in_bl = 1,
         .skip_app_after = 1,
+        .bl_retry_on_first_frame = 1,
         .on_progress = conc_flash_progress,
     };
     char err[128] = {0};
@@ -212,6 +342,10 @@ static void run_inline_flash(struct transport *t)
     if (r == COPRO_FLASH_OK) {
         snprintf(g_flash_msg, sizeof(g_flash_msg), "OK — back in App ('%s')", tag);
         g_flash_status = 1;
+        /* Marker für den Init (headlessCCU-Wartungsmodus): neue Firmware ist
+         * drauf, der Stack soll mit ihr neu starten. */
+        FILE *ok = fopen("/var/run/bmcd-flash-ok", "w");
+        if (ok) { fprintf(ok, "%s\n", tag); fclose(ok); }
     } else if (r == COPRO_FLASH_SKIPPED_VERSION_MATCH) {
         snprintf(g_flash_msg, sizeof(g_flash_msg),
                  "skipped — version match (use force=true to override)");
@@ -747,8 +881,14 @@ int main(int argc, char *argv[])
     if (conf_emit) {
         fprintf(stderr, "CONC: boot-to-app probe (for confgen)\n");
         if (radio_dualcopro_boot_to_app(t->fd, app_tag, sizeof(app_tag)) == 0) {
-            int is_dualcopro = (strstr(app_tag, "DualCoPro_App") != NULL ||
-                                strstr(app_tag, "HMIP_TRX_App")  != NULL);
+            const char *fw_hint = radio_dualcopro_tag_incompatible_hint(app_tag);
+            if (fw_hint) {
+                fprintf(stderr, "CONC: ERROR — %s\n", fw_hint);
+            }
+            /* Inventur-Queries (SGTIN/Version/HW-Typ) funktionieren auch mit
+             * HMIP_TRX_App — nur der multimacd-Stack nicht. */
+            int is_dualcopro = (radio_dualcopro_tag_is_dualcopro_app(app_tag) ||
+                                strcmp(app_tag, "HMIP_TRX_App") == 0);
             if (is_dualcopro) {
                 if (copro_query_sgtin(t->fd, probed_sgtin, 0) == 0) {
                     probed_sgtin_valid = true;
@@ -799,6 +939,9 @@ int main(int argc, char *argv[])
             snprintf(cgbe.hw_kind, sizeof(cgbe.hw_kind), "%s",
                      hw_kind_name(hw.kind));
         }
+        if (probed_hw_valid) {
+            snprintf(g_fw_hw_kind, sizeof(g_fw_hw_kind), "%s", cgbe.hw_kind);
+        }
         snprintf(cgbe.transport_path, sizeof(cgbe.transport_path), "%s", be_path);
         snprintf(cgbe.app_tag, sizeof(cgbe.app_tag), "%s", app_tag);
         if (probed_fw_valid) memcpy(cgbe.firmware, probed_fw, 3);
@@ -838,6 +981,17 @@ int main(int argc, char *argv[])
         if (confgen_emit(&cgin) < 0) {
             fprintf(stderr, "CONC: WARN — confgen had errors (continuing).\n");
         }
+    }
+
+    /* Fallback für das Inline-Flash-Gate ohne Copro-Inventur (-C fehlt oder
+     * Probe scheiterte): nur eindeutige Transport-Kennungen übernehmen.
+     * HB-RF-USB/-2 tragen HM-MOD-RPI-PCB ODER RPI-RF-MOD → bleibt leer. */
+    if (!g_fw_hw_kind[0]) {
+        const char *k = hw.kind == HW_KIND_HMIP_RFUSB     ? "HMIP-RFUSB"
+                      : hw.kind == HW_KIND_RPI_RF_MOD     ? "RPI-RF-MOD"
+                      : hw.kind == HW_KIND_HM_MOD_RPI_PCB ? "HM-MOD-RPI-PCB"
+                      : "";
+        snprintf(g_fw_hw_kind, sizeof(g_fw_hw_kind), "%s", k);
     }
 
     /* Optional opt-in recovery tool: EFM explizit in den Bootloader zwingen

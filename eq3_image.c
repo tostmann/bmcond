@@ -25,7 +25,23 @@ static int hex_nybble(char c)
     return -1;
 }
 
-/* Decodes ASCII-hex-line into bytes. Skipped: whitespace.
+/* CRC16 Poly 0x8005, Init 0xFFFF, MSB-first — Frame-CRC in .eq3-Files. */
+static uint16_t eq3_crc16(const uint8_t *data, size_t len)
+{
+    uint16_t crc = 0xFFFF;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= (uint16_t)data[i] << 8;
+        for (int b = 0; b < 8; ++b)
+            crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x8005)
+                                 : (uint16_t)(crc << 1);
+    }
+    return crc;
+}
+
+/* Decodes ASCII-hex-line into bytes. Skipped: blanks inside the line.
+ * Nach dem ersten Zeilenumbruch darf nur noch Whitespace folgen — eine
+ * zweite Zeile würde sonst still abgeschnitten und als Teil-Image
+ * geflasht.
  * Returns: malloc'd byte-array of length *out_len, or NULL+errno. */
 static uint8_t *hex_decode(const char *line, size_t *out_len)
 {
@@ -34,8 +50,15 @@ static uint8_t *hex_decode(const char *line, size_t *out_len)
     if (!buf) { errno = ENOMEM; return NULL; }
     size_t n = 0;
     int high = -1;
-    for (const char *p = line; *p && *p != '\n' && *p != '\r'; ++p) {
+    int line_ended = 0;
+    for (const char *p = line; *p; ++p) {
+        if (*p == '\n' || *p == '\r') { line_ended = 1; continue; }
         if (isspace((unsigned char)*p)) continue;
+        if (line_ended) {
+            fprintf(stderr, "eq3_image_load: hex data after a line break — "
+                            "not a single-line .eq3 file\n");
+            free(buf); errno = EINVAL; return NULL;
+        }
         int v = hex_nybble(*p);
         if (v < 0) {
             free(buf); errno = EINVAL; return NULL;
@@ -117,7 +140,10 @@ int eq3_image_load(const char *path, eq3_image_t *out)
     if (!f) return -1;
     struct stat st;
     if (stat(path, &st) < 0) { fclose(f); return -1; }
-    if (st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) {
+    if (st.st_size <= 0) {
+        fclose(f); errno = EINVAL; return -1;
+    }
+    if (st.st_size > 4 * 1024 * 1024) {
         fclose(f); errno = EFBIG; return -1;
     }
     char *line = malloc((size_t)st.st_size + 2);
@@ -135,24 +161,15 @@ int eq3_image_load(const char *path, eq3_image_t *out)
         free(bytes); errno = EINVAL; return -1;
     }
 
-    /* 3. Per-chunk-frame split (Iter 3.1-fix-2, RE'd via byte-level
-     * strace-Vergleich von `eq3configcmd update-coprocessor`).
+    /* 3. Frame split (siehe eq3_image.h):
+     *   [LEN_BE:2][payload: LEN-2][CRC16_BE:2] ... lückenlos bis Datei-Ende
      *
-     * Echtes Format (jeder Chunk ist self-contained mit eigenem LEN+CRC):
-     *   [LEN_BE_2 = chunk_size][chunk_size-2 bytes payload][CRC_2]
-     *   [LEN_BE_2 = chunk_size][chunk_size-2 bytes payload][CRC_2]
-     *   ...
-     *   [LEN_BE_2 = ?         ][shorter payload         ][CRC_2]   (last)
+     * stride = LEN + 2.  Ans Bootloader-cmd 0x05 geht nur die Payload; im
+     * Wire-Frame kommt die HMU-CRC neu dazu (hmu_frame_encode).
      *
-     * D.h. stride = chunk_size + 2 (= 2 LEN + (chunk_size-2) payload + 2 CRC).
-     * payload-size pro chunk = chunk_size - 2.
-     *
-     * Java-jar's splitToFrames vergaß die per-chunk-CRC-suffix → ab Frame 1
-     * synchron-fehl → IOException.  eq3configcmd C++ machts korrekt.
-     *
-     * Wir replay'en payloads (= 1:1 was ans Bootloader cmd=0x05 geht) —
-     * CRC ist im Wire-Frame neu (per hmu_frame_encode), die per-chunk-CRC
-     * im File ist ggf. eine andere Verifikation für Image-Integrity. */
+     * Jeder Frame muss vollständig im File liegen und seine CRC stimmen.
+     * Abgeschnittene oder beschädigte Images werden abgelehnt, bevor
+     * irgendein Byte ans Modul geht. */
     uint16_t chunk_size = ((uint16_t)bytes[0] << 8) | bytes[1];
     if (chunk_size < 5 || chunk_size > bytes_len) {
         fprintf(stderr,
@@ -166,9 +183,14 @@ int eq3_image_load(const char *path, eq3_image_t *out)
     size_t n_frames = 0;
 
     size_t pos = 0;
-    while (pos + 2 < bytes_len) {
-        /* Read this chunk's LEN.  Allow last-chunk-shorter-than-chunk_size
-         * via clamping. */
+    while (pos < bytes_len) {
+        if (bytes_len - pos < 2) {
+            fprintf(stderr,
+                "eq3_image_load: %zu stray byte(s) at end of file (pos %zu)\n",
+                bytes_len - pos, pos);
+            for (size_t i = 0; i < n_frames; ++i) free(frames[i].bytes);
+            free(frames); free(bytes); errno = EINVAL; return -1;
+        }
         uint16_t this_len = ((uint16_t)bytes[pos] << 8) | bytes[pos + 1];
         if (this_len < 5) {
             fprintf(stderr, "eq3_image_load: tiny chunk-len %u at pos %zu\n",
@@ -176,18 +198,27 @@ int eq3_image_load(const char *path, eq3_image_t *out)
             for (size_t i = 0; i < n_frames; ++i) free(frames[i].bytes);
             free(frames); free(bytes); errno = EINVAL; return -1;
         }
-        size_t available = bytes_len - pos;
-        size_t this_total = (size_t)this_len + 2;  /* 2 byte CRC suffix */
-        if (this_total > available) this_total = available;
-        if (this_total < 5) break;
-        size_t payload_len = (this_total >= 4) ? this_total - 4 : 0;
-        /* If this is a shortened last chunk (no full CRC tail), still
-         * accept it: payload = available - 2 (skip leading LEN), no CRC. */
-        if (this_total == available && this_total < (size_t)this_len + 2) {
-            /* truncated tail — no CRC suffix */
-            payload_len = available - 2;
+        size_t this_total = (size_t)this_len + 2;  /* LEN-Feld + LEN Bytes */
+        if (this_total > bytes_len - pos) {
+            fprintf(stderr,
+                "eq3_image_load: frame %zu truncated (LEN %u, only %zu bytes left)\n",
+                n_frames, (unsigned)this_len, bytes_len - pos - 2);
+            for (size_t i = 0; i < n_frames; ++i) free(frames[i].bytes);
+            free(frames); free(bytes); errno = EINVAL; return -1;
         }
-        if (payload_len == 0) break;
+        size_t payload_len = (size_t)this_len - 2;
+        const uint8_t *payload = bytes + pos + 2;
+        uint16_t crc_file = ((uint16_t)payload[payload_len] << 8)
+                          | payload[payload_len + 1];
+        uint16_t crc_calc = eq3_crc16(payload, payload_len);
+        if (crc_file != crc_calc) {
+            fprintf(stderr,
+                "eq3_image_load: frame %zu CRC mismatch (file 0x%04X, calc 0x%04X) "
+                "— corrupt or not a coprocessor image\n",
+                n_frames, (unsigned)crc_file, (unsigned)crc_calc);
+            for (size_t i = 0; i < n_frames; ++i) free(frames[i].bytes);
+            free(frames); free(bytes); errno = EBADMSG; return -1;
+        }
 
         /* Bounds guard: cap_frames is sized from the FIRST chunk's LEN, but
          * this loop advances per each chunk's OWN LEN.  A malformed/hostile
@@ -214,11 +245,14 @@ int eq3_image_load(const char *path, eq3_image_t *out)
             free(frames); free(bytes);
             errno = ENOMEM; return -1;
         }
-        memcpy(fr->bytes, bytes + pos + 2, payload_len);
+        memcpy(fr->bytes, payload, payload_len);
         fr->len = payload_len;
         pos += this_total;
     }
     free(bytes);
+    if (n_frames == 0) {
+        free(frames); errno = EINVAL; return -1;
+    }
     out->chunk_size = chunk_size;
 
     /* 4. Filename-Version-Regex */

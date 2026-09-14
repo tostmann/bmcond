@@ -24,6 +24,8 @@
  */
 
 #include "api.h"
+#include "copro_query.h"
+#include "radio_dualcopro.h"
 #include "radio_id.h"
 #include "sources.h"
 #include "transport_usb.h"
@@ -358,6 +360,7 @@ static const char WEBUI_HTML[] =
 ".dot{display:inline-block;width:.7em;height:.7em;border-radius:50%;margin-right:.3em;vertical-align:middle}\n"
 ".dot-green{background:#4caf50}\n"
 ".dot-amber{background:#ff9800}\n"
+".dot-red{background:#e53935}\n"
 ".dot-grey{background:#bbb}\n"
 ".banner{padding:.5em .8em;border-radius:3px;margin:.5em 0}\n"
 ".banner-info{background:#dcefff;color:#003366}\n"
@@ -526,6 +529,7 @@ static const char WEBUI_HTML[] =
 "    const verified=new Set(be.verified_capabilities||[]);\n"
 "    let allOk=true;for(const c of claim)if(!verified.has(c))allOk=false;\n"
 "    const tag=be.app_tag||(be.connected?'active':'');\n"
+"    if(be.firmware_compatible===false)return{color:'red',text:tag+' \\u2014 '+(be.firmware_hint||'incompatible firmware')};\n"
 "    return{color:allOk?'green':'amber',text:tag};\n"
 "  }\n"
 "  if(isLive)return{color:'green',text:'running'};\n"
@@ -1615,14 +1619,22 @@ static void handle_effective(int fd)
              *   (dual_stack-Flag aus confgen-bmcd-config.json).  WebUI
              *   zeigt dann dasselbe für claim und verified, was für
              *   den lean-Pfad ok ist. */
-            int verified_bidcos = (*atag != 0) && strstr(atag, "App") != NULL;
+            /* Nur DualCoPro_App zählt: HMIP_TRX_App / Co_CPU_App lehnt
+             * multimacd ab (Exit mit "install DualCoPro Firmware"), der
+             * Shim-Stack läuft mit diesen Tags also gar nicht. */
+            const char *fw_hint = radio_dualcopro_tag_incompatible_hint(atag);
+            cJSON_AddBoolToObject(dst, "firmware_compatible", fw_hint == NULL);
+            if (fw_hint) cJSON_AddStringToObject(dst, "firmware_hint", fw_hint);
+            int verified_bidcos = radio_dualcopro_tag_is_dualcopro_app(atag);
             int verified_hmip   = verified_bidcos && dual_stack;
             cJSON *verified = cJSON_AddArrayToObject(dst, "verified_capabilities");
             if (verified_bidcos) cJSON_AddItemToArray(verified, cJSON_CreateString("bidcos"));
             if (verified_hmip)   cJSON_AddItemToArray(verified, cJSON_CreateString("hmip"));
 
-            /* connected: simple proxy = boot probe completed successfully. */
-            cJSON_AddBoolToObject(dst, "connected", verified_bidcos != 0);
+            /* connected: simple proxy = boot probe completed successfully
+             * (Modul meldet irgendeine Application, auch inkompatible). */
+            cJSON_AddBoolToObject(dst, "connected",
+                                  *atag != 0 && strstr(atag, "App") != NULL);
 
             cJSON_AddItemToArray(out_backends, dst);
         }
@@ -1771,21 +1783,19 @@ static void handle_firmware_inventory(int cfd)
     cJSON *root = cJSON_CreateObject();
     cJSON *families = cJSON_AddObjectToObject(root, "families");
 
-    struct fw_family {
-        const char *hw_kind;
-        const char *dir;
-    } fams[] = {
-        { "HMIP-RFUSB",     "/firmware/HmIP-RFUSB" },
-        { "HMIP-RFUSB-TK",  "/firmware/HmIP-RFUSB" },  /* same dir, TK-Variante */
-        { "RPI-RF-MOD",     "/firmware/RPI-RF-MOD" },
-        { "HM-MOD-RPI-PCB", "/firmware/HM-MOD-UART" },
+    /* Verzeichnis je Familie aus copro_fw_dir_for_hw_kind() — dieselbe
+     * Tabelle prüft der Inline-Flash vor dem Schreiben. */
+    static const char *const fams[] = {
+        "HMIP-RFUSB", "HMIP-RFUSB-TK", "RPI-RF-MOD", "HM-MOD-RPI-PCB",
     };
     for (size_t k = 0; k < sizeof(fams)/sizeof(fams[0]); ++k) {
-        cJSON *fam = cJSON_AddObjectToObject(families, fams[k].hw_kind);
-        cJSON_AddStringToObject(fam, "dir", fams[k].dir);
+        const char *fam_dir = copro_fw_dir_for_hw_kind(fams[k]);
+        if (!fam_dir) continue;
+        cJSON *fam = cJSON_AddObjectToObject(families, fams[k]);
+        cJSON_AddStringToObject(fam, "dir", fam_dir);
         cJSON *files = cJSON_AddArrayToObject(fam, "files");
 
-        DIR *d = opendir(fams[k].dir);
+        DIR *d = opendir(fam_dir);
         if (!d) {
             cJSON_AddStringToObject(fam, "error", strerror(errno));
             continue;
@@ -1798,7 +1808,7 @@ static void handle_firmware_inventory(int cfd)
             uint8_t v[3];
             if (parse_filename_version(ent->d_name, v) != 0) continue;
             char path[512];
-            snprintf(path, sizeof(path), "%s/%s", fams[k].dir, ent->d_name);
+            snprintf(path, sizeof(path), "%s/%s", fam_dir, ent->d_name);
             struct stat st;
             if (stat(path, &st) != 0) continue;
             cJSON *fe = cJSON_CreateObject();
@@ -1823,7 +1833,7 @@ static void handle_firmware_inventory(int cfd)
             snprintf(vstr, sizeof(vstr), "%u.%u.%u", latest_v[0], latest_v[1], latest_v[2]);
             cJSON_AddStringToObject(latest, "version", vstr);
             char path[512];
-            snprintf(path, sizeof(path), "%s/%s", fams[k].dir, latest_name);
+            snprintf(path, sizeof(path), "%s/%s", fam_dir, latest_name);
             cJSON_AddStringToObject(latest, "path", path);
             cJSON_AddNumberToObject(latest, "bytes", (double)latest_bytes);
         }

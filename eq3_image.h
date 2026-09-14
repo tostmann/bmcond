@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* eq3_image.h — Reader für eq-3 .eq3 Coprocessor-Update-Files
  *
- * Format (RE'd 2026-05-08, Quelle: TRXAdapterUpdater.updateTrxAdapter
- * + splitToFrames):
+ * Format (RE'd 2026-05-08, korrigiert 2026-09-14):
  *
- *   - 1 ASCII-Zeile Hex-Zeichen → decode zu Binary-Stream
- *   - Binary = Sequenz von Frames mit 2-Byte BE Length-Prefix.
- *     Length INKLUSIVE der 2 Length-Bytes.
+ *   - 1 ASCII-Zeile Hex-Zeichen → decode zu Binary-Stream (ein
+ *     abschließender Zeilenumbruch ist erlaubt, weiterer Inhalt nicht)
+ *   - Binary = lückenlose Sequenz von Frames:
+ *       [LEN_BE:2] [payload: LEN-2] [CRC16_BE:2]
+ *     LEN zählt Payload + CRC, NICHT die 2 Längen-Bytes.  Jeder Frame hat
+ *     sein eigenes LEN (der letzte ist meist kürzer).
+ *   - CRC16: Poly 0x8005, Init 0xFFFF, MSB-first, über die Payload.
+ *     Gemessen an allen Coprocessor-Images (DualCoPro/Co_CPU); die
+ *     LAN-Gateway-Images (hm-lgw-*, hmw-lgw-*) tragen diese CRC NICHT und
+ *     werden deshalb abgelehnt — sie sind keine Coprocessor-Images.
  *
- * Per-Frame-Inhalt ist ein vor-signierter `FirmwareUpdateFrame`:
- *     [fcnt:1] [ftyp:1] [addr:3] [payload...]
- * Wir parsen das nicht — Payload ist opake Bytes für das Modul,
- * nonce/imageMac sind drin und vom eq-3-Build-System signiert.
+ * Ans Modul geht nur die Payload (LEN-2 Bytes).  Inhaltlich ist sie
+ * opak (hochentropisch, vom eq-3-Build signiert/verschlüsselt) — wir
+ * parsen sie nicht.
  *
  * Filename-Konvention: `<name>-<MAJOR>.<MINOR>.<PATCH>.eq3`. Der
  * Loader zieht die Soll-Version mit Regex aus dem Filename — NICHT

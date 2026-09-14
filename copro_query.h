@@ -75,6 +75,12 @@ int copro_query_mcu_type(int fd, copro_hw_type_t *type_out, int timeout_ms);
  * Returns const string, niemals NULL. */
 const char *copro_hw_type_name(copro_hw_type_t type, const char *sgtin_hex);
 
+/* Firmware-Image-Verzeichnis für einen hw_kind-Namen aus
+ * copro_hw_type_name() ("HMIP-RFUSB", "HMIP-RFUSB-TK", "RPI-RF-MOD",
+ * "HM-MOD-RPI-PCB").  Returns NULL für unbekannte/leere Namen.  Wird von
+ * /api/firmware/inventory und vom Inline-Flash-Gate gemeinsam genutzt. */
+const char *copro_fw_dir_for_hw_kind(const char *hw_kind);
+
 /* Erfragt Bootloader-Version via Bootloader-Subsystem (dst=0x00 cmd=0x02).
  * Modul muss im BL-Mode sein.  Schreibt 3-Byte Version.
  * Returns 0 bei Erfolg, -1 bei Timeout/Fehler. */
@@ -108,6 +114,11 @@ copro_mode_t copro_classify_tag(const char *tag);
  *
  * RE-Quelle: TRXAdapterUpdater.StartBootloader (Z. 314-334). */
 int copro_start_bootloader(int fd, char *new_tag_out, size_t cap, int timeout_ms);
+
+/* Wie copro_start_bootloader, aber OHNE vorherige Identify-Probe: sendet
+ * COMMON cmd=0x02 unbedingt und wartet auf den BL-Identify-Push.  Für den
+ * Fall, dass das Modul "Bootloader" meldet, Update-Frames aber abweist. */
+int copro_restart_bootloader(int fd, char *new_tag_out, size_t cap, int timeout_ms);
 
 /* Wechselt das Modul in den Application-Mode (analog zu start_bootloader).
  * Sequenz: COMMON cmd=0x03 StartApplication, wait ACK + Push.
@@ -152,6 +163,13 @@ typedef struct {
                                   *     COMMON-Subsystem-Switch supportet. */
     int  skip_app_after;         /* 1 = nach flash NICHT in App switchen.
                                   *     Modul bleibt im BL — Caller verantwortlich. */
+    int  bl_retry_on_first_frame; /* 1 = scheitert bereits Frame 0, einmal
+                                  *     copro_restart_bootloader(), 500 ms
+                                  *     Settle, ab Frame 0 neu senden.
+                                  *     Angelehnt an eq3configcmd -f (das
+                                  *     beim ersten Fehler an beliebigem
+                                  *     Frame neu startet); bmcond startet
+                                  *     bewusst nur bei Frame 0 neu. */
 } copro_flash_opts_t;
 
 /* Flash-Resultat. */

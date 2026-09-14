@@ -29,4 +29,15 @@
  * Returns: 0 = Modul ist im App-Mode, -1 = Boot fehlgeschlagen. */
 int radio_dualcopro_boot_to_app(int fd, char *app_tag_out, size_t app_tag_cap);
 
+/* 1 wenn der Tag eine DualCoPro-Application meldet ("DualCoPro_App", auch
+ * die DUAL_ERR-Pseudo-Variante aus boot_to_app).  Nur diese Firmware
+ * akzeptiert multimacd im Shim-Pfad; bei "HMIP_TRX_App" (reine HmIP-FW) und
+ * "Co_CPU_App" (reine BidCoS-Legacy-FW) beendet sich multimacd mit der
+ * Aufforderung, DualCoPro-Firmware zu installieren. */
+int radio_dualcopro_tag_is_dualcopro_app(const char *tag);
+
+/* Klartext-Hinweis für Application-Tags, die multimacd ablehnt — NULL wenn
+ * der Tag unkritisch ist (DualCoPro_App, Bootloader-Tags, leer). */
+const char *radio_dualcopro_tag_incompatible_hint(const char *tag);
+
 #endif

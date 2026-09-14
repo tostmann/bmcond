@@ -20,9 +20,11 @@
  *
  * caps_actual aus app_tag-Pattern abgeleitet:
  *    "DualCoPro_App"   → BidCoS+HmIP+DualCoPro
- *    "Co_CPU_App"      → BidCoS+DualCoPro (Legacy)
- *    "HMIP_TRX_App"    → BidCoS+HmIP+DualCoPro (HmIP-RFUSB-Familie)
- *    sonst             → DualCoPro nur
+ *    "Co_CPU_App"      → BidCoS+DualCoPro (Legacy-BidCoS-FW, von multimacd
+ *                        abgelehnt)
+ *    "HMIP_TRX_App"    → HmIP+DualCoPro (reine HmIP-FW, von multimacd
+ *                        abgelehnt)
+ *    sonst (inkl. BL)  → DualCoPro nur
  *
  * v0.3.0-alpha Phase 2: Boot-Logik vollständig aus concentrator.c migriert.
  * Phase 3: on_frame_from_module wird ausgebaut für Multi-Backend-Routing.
@@ -47,22 +49,38 @@
 
 /* ───── App-Tag Klassifikation ────────────────────────────────────── */
 
+int radio_dualcopro_tag_is_dualcopro_app(const char *tag)
+{
+    /* "DualCoPro_App" exakt oder die Pseudo-Variante "DualCoPro_App (DUAL_ERR)". */
+    return tag && strncmp(tag, "DualCoPro_App", 13) == 0
+               && (tag[13] == 0 || tag[13] == ' ');
+}
+
+const char *radio_dualcopro_tag_incompatible_hint(const char *tag)
+{
+    if (!tag) return NULL;
+    if (!strcmp(tag, "HMIP_TRX_App"))
+        return "HmIP-only firmware (HMIP_TRX_App) — multimacd requires "
+               "DualCoPro_App; flash the DualCoPro update image for this module";
+    if (!strcmp(tag, "Co_CPU_App"))
+        return "legacy BidCoS firmware (Co_CPU_App) — multimacd requires "
+               "DualCoPro_App; flash the DualCoPro update image for this module";
+    return NULL;
+}
+
 static radio_caps_t caps_from_app_tag(const char *tag)
 {
     if (!tag) return RADIO_CAP_DUALCOPRO;
-    if (!strcmp(tag, "DualCoPro_App"))
+    /* Inkl. DUAL_ERR-Pseudotag — Modul ist im App, antwortet aber DUAL_ERR
+     * auf OS-Anfrage. Voll-capable. */
+    if (radio_dualcopro_tag_is_dualcopro_app(tag))
         return RADIO_CAP_DUALCOPRO | RADIO_CAP_BIDCOS_RX | RADIO_CAP_BIDCOS_TX
              | RADIO_CAP_HMIP_RX | RADIO_CAP_HMIP_TX;
     if (!strcmp(tag, "Co_CPU_App"))
         return RADIO_CAP_DUALCOPRO | RADIO_CAP_BIDCOS_RX | RADIO_CAP_BIDCOS_TX;
-    if (strstr(tag, "HMIP_TRX"))
-        return RADIO_CAP_DUALCOPRO | RADIO_CAP_BIDCOS_RX | RADIO_CAP_BIDCOS_TX
-             | RADIO_CAP_HMIP_RX | RADIO_CAP_HMIP_TX;
-    /* DualCoPro_App (DUAL_ERR) — Modul ist im App, antwortet aber DUAL_ERR
-     * auf OS-Anfrage. Voll-capable. */
-    if (strstr(tag, "DualCoPro"))
-        return RADIO_CAP_DUALCOPRO | RADIO_CAP_BIDCOS_RX | RADIO_CAP_BIDCOS_TX
-             | RADIO_CAP_HMIP_RX | RADIO_CAP_HMIP_TX;
+    if (!strcmp(tag, "HMIP_TRX_App"))
+        return RADIO_CAP_DUALCOPRO | RADIO_CAP_HMIP_RX | RADIO_CAP_HMIP_TX;
+    /* Bootloader-Tags (HMIP_TRX_Bl, Co_CPU_BL) und Unbekanntes: kein Stack. */
     return RADIO_CAP_DUALCOPRO;
 }
 
@@ -71,9 +89,10 @@ static radio_caps_t caps_from_app_tag(const char *tag)
 struct boot_state {
     enum { BOOT_NONE, BOOT_BL, BOOT_APP } got;
     char  app_tag[32];
-    /* Welcher dst lieferte den BL-Tag? Bestimmt CHANGE_APP-Layer:
-     *   HMU_DST_OS    (0x00) → HM-MOD-RPI-PCB / RPI-RF-MOD: OS-CHANGE_APP
-     *   HMU_DST_COMMON(0xfe) → HmIP-RFUSB:                   COMMON-CHANGE_APP
+    /* Welcher dst lieferte den BL-Tag? Bestimmt CHANGE_APP-Layer.  Der
+     * Layer folgt der Bootloader-Familie, nicht der Hardware:
+     *   HMU_DST_OS    (0x00) → Co_CPU_BL:   OS-CHANGE_APP (cmd 0x03)
+     *   HMU_DST_COMMON(0xfe) → HMIP_TRX_Bl: COMMON-StartApplication (cmd 0x03)
      * Empirisch belegt: capture multimacd_hmip_rfusb_20260503/ANALYSIS.md */
     uint8_t bl_dst;
 };
@@ -207,8 +226,9 @@ static int boot_send_common_identify(int fd, uint8_t cnt)
 
 static int boot_send_change_app(int fd, uint8_t cnt, uint8_t dst)
 {
-    /* Wire-Format dst=0xfe (COMMON) for HmIP-RFUSB, dst=0x00 (OS) for
-     * HM-MOD-RPI-PCB / RPI-RF-MOD.  Payload identisch [0x03].  Beleg:
+    /* Wire-Format dst=0xfe (COMMON) für die HMIP_TRX-Bootloader-Familie,
+     * dst=0x00 (OS) für die Co_CPU-Bootloader-Familie.  Payload identisch
+     * [0x03].  Beleg:
      * - HmIP-RFUSB: capture multimacd_hmip_rfusb_20260503/ANALYSIS.md
      *   "Bo 8 = fd0003fe 02031812" = dst=0xfe cnt=2 cmd=0x03
      * - HM-MOD-RPI-PCB: captures/INDEX.md
@@ -266,8 +286,8 @@ int radio_dualcopro_boot_to_app(int fd, char *app_tag_out, size_t app_tag_cap)
 
     if (bs.got == BOOT_BL) {
         /* Layer wählen je nach welchem dst den BL-Tag geliefert hat:
-         *   OS-Layer-Reply  → HM-MOD-RPI-PCB / RPI-RF-MOD: OS-CHANGE_APP
-         *   COMMON-Reply    → HmIP-RFUSB:                   COMMON-CHANGE_APP
+         *   OS-Layer-Reply  → Co_CPU_BL:   OS-CHANGE_APP
+         *   COMMON-Reply    → HMIP_TRX_Bl: COMMON-CHANGE_APP
          * Default-Fallback (kein bl_dst gesetzt) = COMMON, weil ältere
          * bmcd-Versionen das immer so machten. */
         uint8_t change_dst = (bs.bl_dst == HMU_DST_OS) ? HMU_DST_OS : HMU_DST_COMMON;
@@ -317,6 +337,8 @@ static radio_boot_result_t dualcopro_boot(struct backend *be)
     char tag[32];
     int rc = radio_dualcopro_boot_to_app(be->transport->fd, tag, sizeof(tag));
     if (rc < 0) return RADIO_BOOT_FAILED;
+    const char *hint = radio_dualcopro_tag_incompatible_hint(tag);
+    if (hint) fprintf(stderr, "RADIO[dualcopro]: ERROR — %s\n", hint);
     /* App-Tag direkt in info ablegen falls Boot ohne identify aufgerufen */
     snprintf(be->info.app_tag, sizeof(be->info.app_tag), "%s", tag);
     be->info.caps_actual = caps_from_app_tag(tag);
