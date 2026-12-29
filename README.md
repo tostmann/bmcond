@@ -109,6 +109,16 @@ unplugged, however, restart `multimacd`: if the stick is in its
 bootloader when it comes back, `multimacd` does not start its
 application.
 
+In a container, mount the whole `/dev/bus/usb` for a USB stick instead of
+passing its device node with `--device`.  The stick gets a new number,
+and with it a new node, whenever it is plugged in again or its port has
+been switched off.  Note that this gives the container access to all USB
+devices of the host:
+
+```sh
+docker run -v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule 'c 189:* rmw' ...
+```
+
 ## HMIPServer without multimacd
 
 For an installation with HomeMatic IP devices only, `HMIPServer` can
@@ -116,6 +126,12 @@ open the PTY itself.  `multimacd` and its kernel module `eq3_char_loop`
 are not needed then, and neither process needs root or a capability if
 the module is attached through the network.  Classic HomeMatic
 (BidCoS) devices still need `multimacd` and `rfd`.
+
+**If the module is already in use, make a backup of the old installation
+and stop it first.**  When `HMIPServer` starts, it sets its own radio
+address in the module and removes the devices it does not know from the
+module's list (seen with `HMIPServer` 1.5.3 at a simulated module).  With
+an empty data directory it knows none.
 
 ```sh
 busmatic-concentrator -E 192.168.1.50 --raw-uart=/run/raw-uart --start-app
@@ -183,11 +199,18 @@ connection is fine: if a single answer is lost, or if it sends another
 command of its own at the wrong moment.  HomeMatic IP then does not work
 until the module is started the next time.  At the end it tells the module
 which devices it knows, and a lost answer there can leave one of them out.
-With `--start-app`, `bmcond` notices both and makes `HMIPServer` begin
+With `--start-app`, `bmcond` watches for both and makes `HMIPServer` begin
 again, at the latest about 13 seconds after the last of these commands.
 If that has not helped five times, the pauses get longer.  If the log of
 `bmcond` keeps saying `the client has not finished setting the module up`,
 restart `HMIPServer`.
+
+On a heavily overloaded host `bmcond` can miss that `HMIPServer` has
+stopped, if `HMIPServer` takes more than about half a second to read an
+answer from the module.  The log of `bmcond` does not show it then, and
+HomeMatic IP does not work until `HMIPServer` or the module is restarted.
+`HMIPServer` 1.5.3 needed up to 0.1 s on a Raspberry Pi 5, and up to 0.7 s
+on a busy x86 computer when it was limited to 0.15 of a processor core.
 
 If `bmcond` itself is restarted, `HMIPServer` has to be restarted too,
 because its end of the PTY is gone.
@@ -210,7 +233,10 @@ with `--start-app` it could be used again within 1 to 4 seconds, also
 when it came back in its bootloader.
 
 Not tested yet: long-term operation, RPI-RF-MOD, `HMIPServer` with
-`--start-app` at an HmIP-RFUSB, and pairing with `--start-app`.
+`--start-app` at an HmIP-RFUSB, pairing with `--start-app`, Podman, and
+rootless containers.  In the tests with an HmIP-RFUSB `bmcond` ran as root.
+A normal user needs write access to the device node of the stick, or else
+`bmcond` reports `not found / no permission`.
 
 ## JSON status API
 
