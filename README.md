@@ -51,12 +51,15 @@ a PTY symlink served by an unprivileged process.
 | --- | --- | --- |
 | eQ-3 HmIP-RFUSB (`1b1f:c020`) | libusb-direct | `-U 1b1f:c020` |
 | eQ-3 HmIP-RFUSB | CDC-UART via `cp210x` | `-t /dev/ttyUSB0` |
-| HB-RF-USB v1 (FT232RL) + RPI-RF-MOD | libusb-direct, CBUS3-reset | `-U <vid:pid>` |
-| HB-RF-USB-2 (CP2102N) + RPI-RF-MOD | libusb-direct, GPIO.0-reset | `-U <vid:pid>` |
+| HB-RF-USB v1 (FT232RL) + RPI-RF-MOD or HM-MOD-RPI-PCB | libusb-direct, CBUS3-reset | `-U 0403:6f70` |
+| HB-RF-USB-2 (CP2102N) + RPI-RF-MOD | libusb-direct, GPIO.0-reset | `-U 10c4:8c07` |
 | HM-MOD-RPI-PCB | Raspberry Pi UART | `-t /dev/ttyAMA0` |
 | CULFW32 / HMUARTLGW-Dual | TCP | `-N host:port` |
 | HB-RF-ETH (Alexander Reinert) | UDP (port 3008) | `-E host` |
 | RFNetHM (HB-RF-ETH-compatible clone) | UDP (port 3008) | `-E host` |
+
+`-U` opens only a device with exactly this ID; `lsusb` shows it.  For the
+HB-RF-USB-2 `bmcond` also knows `10c4:8d81`, `10c4:8d91` and `10c4:8e4a`.
 
 USB-side per-chip quirks (CP2102N vs FTDI; reset-pin number;
 polarity; pulse duration) live in `transport_usb.c::usb_radio_quirks[]`.
@@ -109,15 +112,18 @@ unplugged, however, restart `multimacd`: if the stick is in its
 bootloader when it comes back, `multimacd` does not start its
 application.
 
-In a container, mount the whole `/dev/bus/usb` for a USB stick instead of
-passing its device node with `--device`.  The stick gets a new number,
-and with it a new node, whenever it is plugged in again or its port has
-been switched off.  Note that this gives the container access to all USB
-devices of the host:
+In a container, mount the whole `/dev/bus/usb` for a USB stick or adapter
+instead of passing it with `--device` (`devices:` in Compose).  It gets a
+new number, and with it a new node, whenever it is plugged in again or
+its port has been switched off.  With `--device` a running container does
+not see the new node, even if you pass the whole directory.  Note that
+the mount gives the container access to all USB devices of the host:
 
 ```sh
 docker run -v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule 'c 189:* rmw' ...
 ```
+
+In Compose these are `volumes:` and `device_cgroup_rules:`.
 
 ## HMIPServer without multimacd
 
@@ -246,12 +252,37 @@ and after its USB port had been switched off for 2 and for 8 seconds,
 with `--start-app` it could be used again within 1 to 4 seconds, also
 when it came back in its bootloader.
 
-Not tested yet: more than nine hours without a break, RPI-RF-MOD,
-`HMIPServer` with `--start-app` at an HmIP-RFUSB, pairing with
-`--start-app`, Podman, and rootless containers.  In the tests with an
-HmIP-RFUSB `bmcond` ran as root.  A normal user needs write access to the
-device node of the stick, or else `bmcond` reports
-`not found / no permission`.
+An HM-MOD-RPI-PCB in an HB-RF-USB v1 has been tested with `HMIPServer`
+1.5.3 and `--start-app` on a Raspberry Pi 5, without a paired device:
+directly (`-U 0403:6f70`), and as a serial port (`-t`; the kernel driver
+`ftdi_sio` does not know this ID and had to be told).  `HMIPServer` had
+set the module up again 3 to 5 seconds after a reset of the module or of
+the adapter, and after the USB port had been switched off for 2 and for 8
+seconds.  The original `multimacd`, without `--start-app`, has been tested
+at this adapter too.  The module answered it again 2 to 3 seconds after a
+USB reset, and after the port had been switched off.
+
+A module on the GPIO pins of a Raspberry Pi is used with `-t`, too.  This
+has not been tested here with `HMIPServer`, but there is a
+[report from a user][gpio] that it works.
+
+[gpio]: https://github.com/rootless-stack/openccu-lite/issues/6#issuecomment-8187290813
+
+Not tested yet: more than nine hours without a break, HB-RF-USB-2,
+RPI-RF-MOD, `HMIPServer` with `--start-app` at an HmIP-RFUSB, pairing
+with `--start-app`, Podman, and rootless containers.
+
+With `-U`, a normal user needs write access to the device node of the
+stick or adapter, or else `bmcond` reports `not found / no permission`.
+In the tests with `HMIPServer` at an HB-RF-USB this udev rule was enough,
+with the user in the group `plugdev` (in a container: `--group-add` with
+the number of the group):
+
+```
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6f70", GROUP="plugdev", MODE="0660"
+```
+
+In the tests with an HmIP-RFUSB `bmcond` ran as root.
 
 ## JSON status API
 
