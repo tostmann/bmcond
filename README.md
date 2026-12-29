@@ -224,7 +224,21 @@ with the real `HMIPServer`, versions 1.3.3 and 1.5.3 (which needs Java
 21), against a simulated box and module, and with 1.5.3 also at an
 HM-MOD-RPI-PCB on an HB-RF-ETH box: 20 seconds without network did not
 disturb `HMIPServer`, and about 14 seconds after a restart of the box it
-had set the module up again (14 to 15 in six runs).
+had set the module up again (14 to 15 in six runs on an x86-64 computer,
+14 in three runs on a Raspberry Pi 5).
+
+`HMIPServer` 1.5.3 and `bmcond` 2026.12.1 then ran at the same module for
+nine hours without a break, on the x86-64 computer and without a paired
+device.  None of 14 network outages of 2 or 20 seconds disturbed
+`HMIPServer`.  After five of seven restarts of the box it had set the
+module up again after 14 to 15 seconds.  The other two times it took 27
+and 28 seconds: a command of its own had stopped `HMIPServer` during the
+setup, as described above, and `bmcond` made it begin again.  The memory
+used by `bmcond` did not grow.
+
+The original `multimacd`, without `--start-app`, has been tested at this
+module too.  The module answered it again about 2 seconds after a network
+outage of 20 seconds, and about 12 seconds after a restart of the box.
 
 An HmIP-RFUSB (firmware 4.4.18) has been tested with `multimacd`, and
 with a small test client in place of `HMIPServer`.  After a USB reset,
@@ -232,11 +246,12 @@ and after its USB port had been switched off for 2 and for 8 seconds,
 with `--start-app` it could be used again within 1 to 4 seconds, also
 when it came back in its bootloader.
 
-Not tested yet: long-term operation, RPI-RF-MOD, `HMIPServer` with
-`--start-app` at an HmIP-RFUSB, pairing with `--start-app`, Podman, and
-rootless containers.  In the tests with an HmIP-RFUSB `bmcond` ran as root.
-A normal user needs write access to the device node of the stick, or else
-`bmcond` reports `not found / no permission`.
+Not tested yet: more than nine hours without a break, RPI-RF-MOD,
+`HMIPServer` with `--start-app` at an HmIP-RFUSB, pairing with
+`--start-app`, Podman, and rootless containers.  In the tests with an
+HmIP-RFUSB `bmcond` ran as root.  A normal user needs write access to the
+device node of the stick, or else `bmcond` reports
+`not found / no permission`.
 
 ## JSON status API
 
