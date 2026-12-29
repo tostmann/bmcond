@@ -65,7 +65,7 @@ format) and migrates it on first write (see *Migration*).
 ### Capability rules
 
 - `bidcos` is set for any DualCoPro radio (HmIP-RFUSB, HM-MOD-RPI-PCB,
-  RPi-RF-MOD via HB-RF-USB), HMUARTLGW classic, CULFW32, HM-LGW2.
+  RPi-RF-MOD via HB-RF-USB), HMUARTLGW classic, CULFW32.
 - `hmip` is set ONLY for DualCoPro radios with paired HmIP firmware
   state.  CULFW32 and pure BidCoS gateways do NOT get `hmip` capability
   (no AES-CCM-128 co-processor).
@@ -96,7 +96,7 @@ Known slot keys (forward-compatible — unknown keys are tolerated):
 |---|---|---|---|
 | `bidcos` | string (source id) or `null` | exclusive (max 1 source) | rfd starts but BidCoS-listener idle; no BidCoS pairing possible |
 | `hmip`   | string (source id) or `null` | exclusive (max 1 source) | HMIPServer.jar does **not** start; InterfacesList.xml omits HmIP slot; `/dev/mmd_hmip` not created |
-| `bidcos_lgw2_out` | object — *reserved, not yet implemented* | n/a | Future: per-BidCoS-source LGW2-Output (TCP-server emulating HM-LGW2).  See `lgw2_emu_in_bmcond` memory. |
+| `bidcos_lgw2_out` | object — *reserved, not yet implemented* | n/a | Future: per-BidCoS-source LGW2-Output (TCP-server emulating HM-LGW2). |
 
 ### Slot validation
 
@@ -436,14 +436,11 @@ confgen will write rfd.conf without HmIP, run.sh skips HMIPServer.jar.
    aren't either.  Possible fix: probe stick serial number via descriptor
    (CP2102N + FTDI both expose iSerial) and use `usb-<vid>-<pid>-<serial>`.
    Defer until someone actually has two of the same stick.
-2. **JSON parser library**: cJSON (~30 KB, glibc-only) vs parson (~15 KB,
-   single-file).  Decide at start of API impl (Task #47).
+2. **JSON parser library**: decided, cJSON.
 3. **Config-file write atomicity**: write to `bmcond.sources.json.tmp`,
    `fsync`, `rename`.  Standard pattern; just call out here as a
    reminder for the impl.
-4. **LGW2-out slot schema**: future work, not in v1.  See
-   `lgw2_emu_in_bmcond` memory in the project memory directory for the
-   sketched UI checkbox flow.
+4. **LGW2-out slot schema**: future work, not in v1.
 5. **Schema versioning policy**: backwards-compat additions (new optional
    fields) do NOT bump `schema_version`.  Removing or renaming fields,
    or changing semantics, does.  Bumps are rare and require migration

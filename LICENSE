@@ -1,7 +1,7 @@
 bmcond — GPL-2.0-or-later
 =========================
 
-Copyright © 2026 Dirk Tostmann <tostmann@gmail.com> and contributors.
+Copyright © 2026 Dirk Tostmann <tostmann@gmail.com>
 
 This program is free software; you can redistribute it and/or modify it
 under the terms of the GNU General Public License as published by the
@@ -14,7 +14,8 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
 General Public License for more details.
 
 You should have received a copy of the GNU General Public License along
-with this program; if not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt>.
+with this program, in the file `COPYING`; if not, see
+<https://www.gnu.org/licenses/old-licenses/gpl-2.0.txt>.
 
   SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -22,25 +23,45 @@ with this program; if not, see <https://www.gnu.org/licenses/old-licenses/gpl-2.
 What this covers
 ──────────────────────────────────────────────────────────────────────────
 
-bmcond (the busmatic-concentrator) is a userspace daemon that replaces
-eQ-3's closed-source `multimacd` for HomeMatic radio modules.  Pure C,
-links only against glibc.  No eQ-3 source code is incorporated.
+bmcond (busmatic-concentrator) is a userspace daemon that connects
+HomeMatic and HomeMatic IP radio modules to eQ-3's `multimacd` or, for
+HomeMatic IP alone, directly to `HMIPServer`.  It is written in C and
+neither includes nor links any eQ-3 program.  It links against these
+libraries, which are not part of this repository:
 
-Frame-codec logic (BidCoS, HmIP, DualCoPro, LLMAC) was written from
-scratch based on:
-- AskSinPP (GPL) — public AskSin-Frame-Layout reference
-- piVCCU (GPLv2) — DualCoPro probe sequence cross-checked
-- multimacd live-strace observation — protocol behaviour pattern
+- glibc (LGPL-2.1-or-later)
+- libusb-1.0 (LGPL-2.1-or-later)
+- cJSON (MIT)
 
-See CREDITS.md for full attribution.
+──────────────────────────────────────────────────────────────────────────
+References
+──────────────────────────────────────────────────────────────────────────
+
+These public projects served as references for protocols and device
+behaviour:
+
+- piVCCU, kernel modules (Alexander Reinert, GPL-2.0-or-later): the
+  frame format of the radio modules, the UDP protocol of the HB-RF-ETH
+  and its CRC routine (`hb_rf_eth.c`), the USB adapters (`hb_rf_usb.c`,
+  `hb_rf_usb_2.c`), the ioctls of `/dev/raw-uart` (`generic_raw_uart.h`)
+- piVCCU, `detect_radio_module` (Alexander Reinert, Apache-2.0):
+  how to identify a radio module
+- HB-RF-ETH firmware (Alexander Reinert, CC BY-NC-SA 4.0):
+  how the box handles its session numbers
+- AskSinPP (pa-pa, CC BY-NC-SA 3.0 DE): cross-check of the layout of
+  AskSin frames, which bmcond passes on without decoding them
+
+Further details come from eQ-3's own programs and their traffic with a
+radio module; see the comments in `copro_query.c` and `copro_query.h`.
 
 ──────────────────────────────────────────────────────────────────────────
 Third-party material at runtime (not part of this repository)
 ──────────────────────────────────────────────────────────────────────────
 
-When deployed, bmcond talks to:
-- eQ-3 closed-source binaries (rfd, HMServer.jar) via XML-RPC over PTY/HTTP
-  — NOT linked, NOT redistributed by this repository.
-- HomeMatic / HomeMatic IP radio hardware (HM-MOD-RPI-PCB, HmIP-RFUSB,
-  HM-LGW-O-TW-W-EU) — protocol implementation here is for interoperability
-  per §69e UrhG / EU-Directive 2009/24/EG Article 6.
+- eQ-3's `multimacd` and `HMIPServer`, under eQ-3's own licence terms.
+  bmcond exchanges bytes with them over a pseudo terminal; it neither
+  links nor redistributes them.
+- HomeMatic and HomeMatic IP radio hardware, see the table in
+  `README.md`.  The protocol implementation serves interoperability
+  (§§ 69d(3) and 69e UrhG, Articles 5(3) and 6 of Directive
+  2009/24/EC).

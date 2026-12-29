@@ -386,7 +386,7 @@ docs/                 sources_schema.md + sources.example.json
 
 ## License
 
-GPL-2.0-or-later — see `LICENSE`.
+GPL-2.0-or-later — see `LICENSE`, full text in `COPYING`.
 
 ## Author
 
