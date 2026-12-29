@@ -1,35 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* busmatic-concentrator — pure userspace transport-shim für multimacd.
+/* busmatic-concentrator — userspace transport-shim for HomeMatic radio modules.
  *
- * Architektur (lean, post-2026.5.6):
+ * bmcond replaces the kernel path to the module, nothing else:
  *
- *   bmcond ist KEIN Mac-Layer-Replacement.  multimacd (eq-3 proprietär,
- *   GPLv2-eq3_char_loop) ist die legitime Mac-Layer — DUTY/CSMA/AES/
- *   LLMAC-Translation/3burst-Retry passieren dort.
+ *   piVCCU:   hb_rf_usb_2.ko / hb_rf_eth.ko / generic_raw_uart.ko
+ *             → /dev/raw-uart (char device)
+ *   bmcond:   transport_{uart,tcp,usb,eth}  +  PTY
+ *             → --raw-uart=PATH (symlink to the PTY's slave side)
  *
- *   bmcond ersetzt nur den Kernel-Pfad:
- *     piVCCU:   hb_rf_usb_2.ko / hb_rf_eth.ko / generic_raw_uart.ko
- *               → /dev/raw-uart (Char-Device, multimacd opens this)
- *     bmcond:   transport_{uart,tcp,usb,eth,rfnethm}  +  PTY
- *               → /dev/raw-uart (Symlink auf PTY-slave, multimacd opens this)
+ * It is NOT a MAC layer: duty cycle, CSMA, AES, LLMAC translation and 3-burst
+ * retry belong to the program that opens the PTY.  That is
  *
- *   Der Concentrator macht ausschließlich byte-pump zwischen einem
- *   Transport-fd und der PTY-master-Seite (via run_raw_uart_shim).
- *   Plus: einmaliger Boot-to-App (radio_dualcopro_boot_to_app) zur
- *   Hardware-Identifikation, optional .eq3-Flash für firmware-update,
- *   und confgen-Output für rfd.conf + /var/run/bmcd-config.json.
+ *   multimacd    BidCoS and HmIP (eq-3, with GPLv2 eq3_char_loop behind it), or
+ *   HMIPServer   HmIP only, directly on the PTY.  It cannot start the module's
+ *                application by itself, so use --start-app.
  *
- * CLI (Lean-Mode):
- *
- *   busmatic-concentrator \
- *     -U 1b1f:c020          (oder -t /dev/ttyAMA0, -N host:port, -E host)
- *     --raw-uart=/dev/raw-uart
- *     [-H HMID -S SERIAL -F MAJOR.MINOR.PATCH -G SGTIN]
- *     [-C [-D]]             (confgen emit / dry-run)
- *     [-v [-V]]             (verbose / very-verbose)
- *
- *   --raw-uart=PATH ist im Lean-Mode PFLICHT — ohne PTY-shim ist
- *   bmcond funktionslos.
+ * The program is a byte pump between the transport and the PTY (pump_run),
+ * plus: starting the module's application on request (-C, --start-app), an
+ * optional .eq3 firmware update, and confgen output for rfd.conf and
+ * /var/run/bmcd-config.json.  See usage() for the options.
  *
  * Lizenz: GPL-2.0-or-later
  */
@@ -40,9 +29,14 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <termios.h>
 #include <time.h>
@@ -53,8 +47,11 @@
 #include "confgen.h"
 #include "copro_query.h"
 #include "eq3_image.h"
+#include "frame.h"
 #include "hardware.h"
+#include "hmip_setup.h"
 #include "io_write.h"
+#include "linkstate.h"
 #include "radio_dualcopro.h"
 #include "radio_id.h"
 #include "transport.h"
@@ -84,24 +81,6 @@ void bridge_init(bridge_state_t *st)
     st->hmid[0] = 0x32; st->hmid[1] = 0xf1; st->hmid[2] = 0xdf;
     snprintf(st->serial, sizeof(st->serial), "BMC0000001");
     st->firmware[0] = 2; st->firmware[1] = 8; st->firmware[2] = 6;
-}
-
-/* ─── transport_reconnect — Backoff-Loop für Disconnect-Recovery ──────── */
-
-static int transport_reconnect(struct transport *t)
-{
-    int delay = 1;
-    while (!g_stop) {
-        if (transport_open(t) == 0) {
-            fprintf(stderr, "CONC: %s reconnected to %s\n", t->label, t->target);
-            return 0;
-        }
-        fprintf(stderr, "CONC: %s reconnect to %s failed: %s — retry in %ds\n",
-                t->label, t->target, strerror(errno), delay);
-        for (int i = 0; i < delay && !g_stop; ++i) sleep(1);
-        if (delay < 30) delay = (delay * 2 > 30) ? 30 : delay * 2;
-    }
-    return -1;
 }
 
 /* ─── Inline-Flash (API-getriggert, läuft im main-loop) ──────────────── */
@@ -155,6 +134,13 @@ int bmcd_inline_flash_request(const char *image_path, const char *backend_name,
     }
     int st = g_flash_status;
     if (st == 0 && rc == ETIMEDOUT) st = 3;
+    if (g_flash_request) {
+        /* Not even started because the transport is down.  Withdraw it: nobody
+         * expects a firmware update to run when the module is back, hours after
+         * it was reported as failed. */
+        g_flash_request = 0;
+        snprintf(g_flash_msg, sizeof(g_flash_msg), "not started — module not reachable");
+    }
     if (msg_out && msg_cap) snprintf(msg_out, msg_cap, "%s", g_flash_msg);
     pthread_mutex_unlock(&g_flash_mu);
     if (st == 1) return 0;        /* OK */
@@ -391,158 +377,721 @@ static void cap_dump(const char *dir, const uint8_t *b, ssize_t n)
     fflush(g_cap);
 }
 
-/* ─── run_raw_uart_shim — byte-pump zwischen Transport und PTY-master ──
+/* ─── pump — byte pump between transport and PTY ──────────────────────
  *
- * Multimacd öffnet die PTY-slave-Seite (über `link_path`-symlink) als
- * "Coprocessor Device Path" und macht selbst HMU-Demux + LLMAC-Translate
- * + 3burst-Retry + DUTY/CSMA/AES.  Wir liefern nur rohe Bytes.
+ * The client opens the slave side of the PTY through the `link_path` symlink
+ * as its coprocessor device and speaks to the module by itself: multimacd (HMU
+ * demux, LLMAC translation, 3-burst retry, duty cycle, CSMA, AES) or, for
+ * HmIP without multimacd, HMIPServer.  We only deliver raw bytes.
  *
- * Lifecycle: bei Disconnect des Transports versucht der Pumper periodisch
- * reconnect (transport_reconnect macht backoff).  PTY bleibt offen — wenn
- * multimacd offen hält, sieht es einfach byte-Stillstand.  Kein Crash.
+ * On top of that the pump gives the client what it could rely on with the
+ * kernel drivers, and what a bare PTY does not provide:
  *
- * Inline-Flash-Hook: vor jedem select-Cycle prüfen ob g_flash_request
- * gesetzt ist; wenn ja, transport_close + run_inline_flash + reopen.
+ *   open         finds an empty receive buffer.  What the module sent while
+ *                nobody had the PTY open is discarded, not kept for later.
+ *   lost link    writes are dropped while the module cannot be reached.  They
+ *                are not delivered when it comes back, minutes later.  (What is
+ *                written while the module is being started waits: seconds.)
+ *   visibility   the state is kept in linkstate.h and shown by the API, where
+ *                the kernel drivers have `is_connected` in sysfs.
+ *   no client    costs no CPU time.
+ *
+ * The PTY stays open while the transport reconnects; the client just sees
+ * silence.
+ *
+ * With --start-app the client is HMIPServer, which cannot cope with silence
+ * while it sets the module up: it sends each request once and waits for the
+ * answer without a time limit.  Once the module can be reached again, or if
+ * HMIPServer has stopped although the link is up, we help it along, see
+ * hmip_setup.h.  After the setup it gives up on a lost request by itself.  It is
+ * left alone then if the module has certainly kept running.  Only the HB-RF-ETH
+ * transport knows that.
  */
-static int run_raw_uart_shim(struct transport *t, const char *link_path, int verbose)
+
+#define PUMP_POLL_MS            1000   /* normal operation */
+#define PUMP_POLL_NO_LINK_MS    100    /* react quickly when the link is back */
+#define PUMP_POLL_NO_CLIENT_MS  50     /* nothing reports an open(), so look */
+#define PUMP_POLL_HOLD_MS       20     /* while the client waits, see struct hold */
+#define PUMP_START_RETRY_MS     5000
+#define PUMP_STABLE_MS          5000   /* a connection that has lasted so long */
+#define PUMP_RETRY_MAX_S        30
+#define PUMP_RETRY_LOCAL_S      2      /* the same for a device at this computer */
+
+/* The parts of the module that recognise a repeated command by its counter, see
+ * radio_dualcopro.h, each with a harmless question. */
+static const struct { uint8_t dst, question, answer; } g_part[] = {
+    { HMU_DST_COMMON, 0x01, 0x05 },     /* identify */
+    { HMU_DST_APP,    0x03, 0x04 },     /* duty cycle */
+    { HMU_DST_HMIP,   0x0a, 0x06 },     /* frame counter */
+};
+#define PARTS   (sizeof(g_part) / sizeof(g_part[0]))
+
+/* The commands to such a part.  One may get lost, and the module does not take one
+ * that it refuses as "busy".  So until it has answered, there may be several that
+ * can be the last one it has taken. */
+struct sent {
+    bool        maybe[256];     /* one of these has this counter */
+    int         cnt;            /* the last one passed on, -1 = none */
+};
+
+/* We have asked the module something ourselves.  Until it has answered, it would
+ * refuse the client's command, so the client's bytes wait. */
+#define PUMP_HOLD_MS            1000   /* nearly every answer comes within 300 ms */
+
+struct hold {
+    uint64_t    until;          /* no longer than that (mono_ms); 0 = not waiting */
+    uint8_t     dst, cnt, answer;
+    uint8_t     buf[2048];
+    size_t      len;
+};
+
+struct pump {
+    struct transport *t;
+    const char *link_path;
+    int         verbose;
+    bool        start_app;      /* --start-app */
+
+    int         master_fd;      /* -1 until the first connection */
+    char        slave_name[128];
+    struct termios tio;         /* line settings a client finds */
+    bool        published;      /* link_path exists */
+    bool        client;         /* somebody has the slave side open */
+    size_t      dropped;        /* client bytes since the link was last up */
+    uint64_t    connected_at;   /* mono_ms() of the last success */
+    int         brief;          /* so many connections in a row did not last */
+
+    /* --start-app only: */
+    struct hmip_setup setup;    /* does the client get through with that? */
+    hmu_decoder_t from_client;  /* what it sends … */
+    hmu_decoder_t to_client;    /* … and what it gets */
+    bool        passing;        /* … goes to the module now, … */
+    bool        cut;            /* … but part of the frame has gone before */
+    struct sent sent[PARTS];    /* see pump_note_command() */
+    struct hold hold;
+    hmu_decoder_t watch;        /* looks for a module reset in passing, … */
+    bool        reset_seen;     /* … has found one; also for the end of hold */
+    bool        state_lost;     /* the client has to set the module up again and
+                                 * has not been told yet */
+    bool        fresh;          /* transport was just opened */
+    bool        failed;         /* the last attempt to start the module failed */
+    bool        bidcos_only;    /* its firmware is of no use to HMIPServer */
+    uint64_t    start_at;       /* do not try again before (mono_ms) */
+};
+
+static uint64_t mono_ms(void)
 {
-    int master_fd = -1, slave_fd = -1;
-    char slave_name[128] = {0};
-    if (openpty(&master_fd, &slave_fd, slave_name, NULL, NULL) < 0) {
-        fprintf(stderr, "shim: openpty failed: %s\n", strerror(errno));
-        return 1;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
+/* Called from the transport's thread.  Only this callback moves the link
+ * between "down" and "starting" while such a transport is open; the pump then
+ * takes it from "starting" to "up". */
+static atomic_bool g_peer_back;        /* reported since the pump last looked */
+static atomic_bool g_peer_restarted;   /* … and it was a new session */
+
+static void on_transport_link(void *arg, enum transport_link ev)
+{
+    (void)arg;
+    if (ev == TRANSPORT_LINK_LOST) {
+        link_set(LINK_DOWN, "the box does not answer");
+        return;
     }
-    struct termios tio;
-    tcgetattr(slave_fd, &tio);
-    cfmakeraw(&tio);
-    cfsetspeed(&tio, B115200);
-    tcsetattr(slave_fd, TCSANOW, &tio);
-    close(slave_fd);
+    if (ev == TRANSPORT_LINK_RESTARTED) atomic_store(&g_peer_restarted, true);
+    atomic_store(&g_peer_back, true);
+    link_set(LINK_STARTING, NULL);
+}
 
-    int fl = fcntl(master_fd, F_GETFL, 0);
-    fcntl(master_fd, F_SETFL, fl | O_NONBLOCK);
+static void pump_dump(const struct pump *p, const char *what,
+                      const uint8_t *buf, ssize_t n)
+{
+    if (p->verbose <= 1) return;
+    fprintf(stderr, "shim: %s %zd:", what, n);
+    for (ssize_t k = 0; k < n && k < 64; ++k) fprintf(stderr, " %02x", buf[k]);
+    fprintf(stderr, "\n");
+}
 
-    if (link_path && link_path[0]) {
-        unlink(link_path);
-        if (symlink(slave_name, link_path) < 0) {
-            fprintf(stderr,
-                "shim: symlink %s -> %s failed: %s — multimacd config muss "
-                "auf %s direkt zeigen\n",
-                link_path, slave_name, strerror(errno), slave_name);
+static short pty_events(const struct pump *p)
+{
+    struct pollfd m = { .fd = p->master_fd, .events = POLLIN };
+    return poll(&m, 1, 0) >= 0 ? m.revents : POLLHUP;
+}
+
+static void pump_to_module(struct pump *p, const uint8_t *buf, size_t n)
+{
+    /* Full write with bounded back-pressure: a single write() to a non-blocking
+     * transport (USB/TCP/UART) silently drops the tail of a command frame on
+     * EAGAIN/short-write.  ETH's fd is blocking → fast path. */
+    if (io_write_all(p->t->fd, buf, n, 2000) < 0) {
+        fprintf(stderr, "shim: transport write (%zu bytes dropped): %s\n",
+                n, strerror(errno));
+        link_count_tx(0, n);
+    } else {
+        link_count_tx(n, 0);
+    }
+    cap_dump("TX", buf, (ssize_t)n);
+    pump_dump(p, "tx", buf, (ssize_t)n);
+}
+
+/* From the client to the module, as soon as it is its turn. */
+static void pump_pass(struct pump *p, const uint8_t *buf, size_t n)
+{
+    struct hold *h = &p->hold;
+    if (h->until && n <= sizeof(h->buf) - h->len) {
+        memcpy(h->buf + h->len, buf, n);
+        h->len += n;
+    } else {
+        pump_to_module(p, buf, n);
+    }
+}
+
+/* This command is the next one for the module.  See radio_dualcopro.h: if it has
+ * the counter of the last one the module has taken, the module takes it for that
+ * one.  HMIPServer begins to count at random, so every 256th time it would get the
+ * name of the application when it asks for the SGTIN, and it asks only once.  So
+ * put a harmless question in between if that may happen and it is not too late.
+ * (When HMIPServer itself repeats a command, it uses a new counter.) */
+static void pump_note_command(struct pump *p, uint8_t dst, uint8_t cnt, bool too_late)
+{
+    for (size_t i = 0; i < PARTS; ++i) {
+        if (g_part[i].dst != dst) continue;
+        struct sent *s = &p->sent[i];
+        bool in_between = s->maybe[cnt] && !too_late;
+        s->maybe[cnt] = true;
+        s->cnt = cnt;
+        if (!in_between) continue;
+
+        uint8_t frame[HMU_MAX_FRAME_ESC], own = cnt ^ 0x80;
+        int len = hmu_frame_encode(dst, own, &g_part[i].question, 1, frame, sizeof(frame));
+        if (len < 0) continue;
+        pump_to_module(p, frame, (size_t)len);
+        s->maybe[own] = true;
+        p->hold.until  = mono_ms() + PUMP_HOLD_MS;
+        p->hold.dst    = dst;
+        p->hold.cnt    = own;
+        p->hold.answer = g_part[i].answer;
+    }
+}
+
+/* If the module has taken the last command that was passed on, it can only be that
+ * one. */
+static void pump_note_answer(struct pump *p, uint8_t dst, uint8_t cnt,
+                             const uint8_t *payload, size_t plen)
+{
+    if (p->hold.until && p->hold.dst == dst) return;    /* that one is still here */
+    for (size_t i = 0; i < PARTS; ++i) {
+        struct sent *s = &p->sent[i];
+        if (g_part[i].dst != dst || s->cnt != cnt || plen < 2
+            || payload[0] != g_part[i].answer || payload[1] == 0x02 /* busy */) continue;
+        memset(s->maybe, false, sizeof(s->maybe));
+        s->maybe[cnt] = true;
+    }
+}
+
+static void on_client_frame(void *ctx, uint8_t dst, uint8_t cnt,
+                            const uint8_t *payload, size_t plen)
+{
+    struct pump *p = ctx;
+    hmip_setup_request(&p->setup, mono_ms(), dst, cnt, payload, plen);
+    if (p->passing) pump_note_command(p, dst, cnt, p->cut);
+}
+
+static void on_frame_for_client(void *ctx, uint8_t dst, uint8_t cnt,
+                                const uint8_t *payload, size_t plen)
+{
+    struct pump *p = ctx;
+    /* not if we have asked, see pump_note_command() */
+    if (p->hold.until && dst == p->hold.dst && cnt == p->hold.cnt) return;
+    hmip_setup_answer(&p->setup, mono_ms(), dst, cnt, payload, plen);
+}
+
+/* POLLHUP on the master = nobody has the slave side open. */
+static void pump_look_for_client(struct pump *p)
+{
+    if (p->client || p->master_fd < 0) return;
+    short ev = pty_events(p);
+    /* POLLIN | POLLHUP: opened, written to and closed again since we last
+     * looked.  Treat it like a client that is about to leave. */
+    if ((ev & POLLHUP) && !(ev & POLLIN)) return;
+    p->client = true;
+    hmip_setup_reset(&p->setup);
+    hmu_decoder_init(&p->from_client, on_client_frame, p);
+    link_note_client(true);
+    fprintf(stderr, "shim: client attached\n");
+}
+
+/* The last client has closed the PTY.  Whatever it did not read is still queued
+ * on the slave side and would be the first thing the next client gets, so it
+ * has to go.  Only somebody who has the slave side open can empty that queue. */
+static void pump_client_left(struct pump *p)
+{
+    hmip_setup_reset(&p->setup);
+    p->client = false;
+    link_note_client(false);
+    fprintf(stderr, "shim: client detached\n");
+
+    int flags = O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC;
+    int fd = ioctl(p->master_fd, TIOCGPTPEER, flags);
+    if (fd < 0) fd = open(p->slave_name, flags);
+    if (fd < 0) {
+        fprintf(stderr, "shim: cannot empty %s: %s\n", p->slave_name, strerror(errno));
+        return;
+    }
+    uint8_t buf[1024];
+    size_t stale = 0;
+    ssize_t n;
+    while ((n = read(fd, buf, sizeof(buf))) > 0) stale += (size_t)n;
+    tcflush(fd, TCIFLUSH);
+    tcsetattr(fd, TCSANOW, &p->tio);
+    close(fd);
+    if (stale && p->verbose) fprintf(stderr, "shim: %zu unread bytes discarded\n", stale);
+}
+
+static void pump_drop(struct pump *p, const uint8_t *buf, ssize_t n)
+{
+    p->dropped += (size_t)n;
+    link_count_tx(0, (size_t)n);
+    pump_dump(p, "dropped tx", buf, n);
+}
+
+/* The module has answered our question, or it is not going to. */
+static void pump_end_hold(struct pump *p)
+{
+    struct hold *h = &p->hold;
+    size_t n = h->len;
+    h->until = 0;
+    h->len = 0;
+    if (n == 0) return;
+    if (p->t->fd >= 0 && link_get_state() == LINK_UP) pump_to_module(p, h->buf, n);
+    else pump_drop(p, h->buf, (ssize_t)n);
+}
+
+/* Client → module */
+static void pump_from_client(struct pump *p, short revents)
+{
+    uint8_t buf[2048];
+    ssize_t n = read(p->master_fd, buf, sizeof(buf));
+    if (n <= 0) {
+        if (revents & POLLHUP) pump_client_left(p);
+        /* EIO: closed just now, the next poll() will tell */
+        else if (n < 0 && errno != EAGAIN && errno != EINTR && errno != EIO)
+            fprintf(stderr, "shim: pty read: %s\n", strerror(errno));
+        return;
+    }
+    p->passing = p->t->fd >= 0 && link_get_state() == LINK_UP;
+    if (p->start_app) {
+        p->cut = p->from_client.state != HMU_DEC_HUNT_MAGIC;
+        hmu_decoder_feed(&p->from_client, buf, (size_t)n);
+    }
+    if (p->passing) pump_pass(p, buf, (size_t)n);
+    else pump_drop(p, buf, n);
+}
+
+/* The client has been writing while the module was being started, and nobody has
+ * read that.  Drop it; the link is not up yet.  hmip_setup.c gets to know it. */
+static void pump_drop_waiting(struct pump *p)
+{
+    /* no longer than that, or a client that never stops would keep us here */
+    for (int i = 0; i < 4 && p->client; ++i) {
+        short ev = pty_events(p);
+        if (!(ev & POLLIN)) return;
+        pump_from_client(p, ev);
+    }
+}
+
+/* Let time pass while the transport is not connected.  The client keeps
+ * writing meanwhile; its bytes must not pile up in the PTY. */
+static void pump_wait(struct pump *p, int ms)
+{
+    uint64_t end = mono_ms() + (uint64_t)ms;
+    for (uint64_t now; !g_stop && (now = mono_ms()) < end; ) {
+        pump_look_for_client(p);
+        int step = p->client ? PUMP_POLL_MS : PUMP_POLL_NO_CLIENT_MS;
+        if ((uint64_t)step > end - now) step = (int)(end - now);
+        struct pollfd m = { .fd = p->client ? p->master_fd : -1, .events = POLLIN };
+        if (poll(&m, 1, step) > 0) pump_from_client(p, m.revents);
+    }
+}
+
+/* 1, 2, 4 … 30 s.  Not for a device at this computer: whoever plugs it in again
+ * does not want to wait. */
+static int pump_pause_s(const struct pump *p, int nth)
+{
+    int s = nth < 1 ? 0 : nth > 5 ? PUMP_RETRY_MAX_S : 1 << (nth - 1);
+    return p->t->ops->local && s > PUMP_RETRY_LOCAL_S ? PUMP_RETRY_LOCAL_S : s;
+}
+
+/* Open the transport, however long it takes.  Returns -1 only on g_stop. */
+static int pump_connect(struct pump *p, const char *why)
+{
+    struct transport *t = p->t;
+    link_state_t down = link_get_state() == LINK_CONNECTING ? LINK_CONNECTING : LINK_DOWN;
+    if (t->fd >= 0) transport_close(t);
+    link_set(down, why);
+
+    /* A connection that ends at once is no success: a server that already has a
+     * client would be called without a pause. */
+    bool brief = p->connected_at && mono_ms() - p->connected_at < PUMP_STABLE_MS;
+    p->brief = brief ? p->brief + 1 : 0;
+    int pause = pump_pause_s(p, p->brief);
+    if (pause)
+        fprintf(stderr, "CONC: %s connection to %s did not last — retry in %ds\n",
+                t->label, t->target, pause);
+
+    /* Nobody knows what has happened to the module until the next connection.  If
+     * it was without power, HMIPServer has to set it up again.  Not every module
+     * waits in its bootloader then, so that would go unnoticed. */
+    if (p->connected_at) p->state_lost = true;
+
+    int told = 0;
+    uint64_t told_at = 0;
+    for (int nth = 1;; ++nth) {
+        pump_wait(p, pause * 1000);
+        if (g_stop) return -1;
+        if (transport_open(t) == 0) break;
+        int err = errno;
+        pause = pump_pause_s(p, nth);
+        if (nth <= 5 || err != told || mono_ms() - told_at >= PUMP_RETRY_MAX_S * 1000u) {
+            fprintf(stderr, "CONC: %s connect to %s failed: %s — retry in %ds\n",
+                    t->label, t->target, strerror(err), pause);
+            told = err;
+            told_at = mono_ms();
+        }
+        link_set(down, strerror(err));
+    }
+    p->connected_at = mono_ms();
+    fprintf(stderr, "CONC: %s connected to %s\n", t->label, t->target);
+    p->fresh = true;
+    p->failed = false;
+    p->start_at = 0;
+    link_set(LINK_STARTING, NULL);
+    return 0;
+}
+
+/* The module can be used: create the path a client waits for. */
+static void pump_publish(struct pump *p)
+{
+    if (p->published) return;
+    unlink(p->link_path);
+    if (symlink(p->slave_name, p->link_path) < 0) {
+        fprintf(stderr,
+            "shim: symlink %s -> %s failed: %s — the client has to open %s itself\n",
+            p->link_path, p->slave_name, strerror(errno), p->slave_name);
+    } else {
+        p->published = true;
+    }
+    fprintf(stderr, "shim: raw-uart PTY %s <- %s <-> transport %s (%s)\n",
+            p->slave_name, p->link_path, p->t->target, p->t->label);
+}
+
+static void watch_on_frame(void *ctx, uint8_t dst, uint8_t cnt,
+                           const uint8_t *payload, size_t plen)
+{
+    struct pump *p = ctx;
+    struct hold *h = &p->hold;
+    if (radio_dualcopro_is_bootloader_event(dst, payload, plen)) p->reset_seen = true;
+    pump_note_answer(p, dst, cnt, payload, plen);
+    if (h->until && dst == h->dst && cnt == h->cnt && plen > 0 && payload[0] == h->answer)
+        h->until = mono_ms();
+}
+
+/* --start-app: the client has no way to get the module out of its bootloader,
+ * so we do it — after every (re)connect and whenever the module was reset.
+ * Returns -1 if the module is not running its application afterwards. */
+static int pump_start_module(struct pump *p, radio_start_event_t *ev)
+{
+    struct transport *t = p->t;
+    char tag[32] = {0};
+
+    if (p->failed) {
+        /* Transports with a reset line give the module another reset. */
+        transport_close(t);
+        /* The transport's thread is gone.  Forget a loss it reported just
+         * before; from here on the new connection counts. */
+        link_move(LINK_DOWN, LINK_STARTING, NULL);
+        if (transport_open(t) == 0) p->connected_at = mono_ms();
+        else if (pump_connect(p, strerror(errno)) < 0) return -1;
+        p->fresh = true;
+    }
+    int settle = (p->fresh || p->state_lost) ? RADIO_START_SETTLE_MS : 0;
+    if (radio_dualcopro_start_app(t->fd, settle, tag, sizeof(tag), ev, &g_stop) < 0) return -1;
+    link_note_module(tag, ev->started);
+    /* If the application has kept running, somebody else may have used it before.
+     * One that has just started knows nothing yet, but it may still get commands
+     * that have been on their way for a while. */
+    for (size_t i = 0; i < PARTS; ++i) {
+        if (!ev->started) memset(p->sent[i].maybe, true, sizeof(p->sent[i].maybe));
+        p->sent[i].cnt = -1;
+    }
+    memset(p->sent[0].maybe, true, RADIO_START_COUNTERS);   /* those just now */
+    p->bidcos_only = radio_dualcopro_tag_is_bidcos_only(tag);
+    /* No other module has that firmware.  Knowing this, the API can check
+     * whether the image for the update is the right one. */
+    if (p->bidcos_only && !g_fw_hw_kind[0])
+        snprintf(g_fw_hw_kind, sizeof(g_fw_hw_kind), "HM-MOD-RPI-PCB");
+    return 0;
+}
+
+static void pump_ask_again(struct pump *p, const struct hmip_command *q)
+{
+    uint8_t frame[HMU_MAX_FRAME_ESC];
+    int len = hmu_frame_encode(HMU_DST_COMMON, q->cnt, &q->cmd, 1, frame, sizeof(frame));
+    if (len < 0) return;
+    fprintf(stderr, "shim: repeating the client's question to the module\n");
+    pump_note_command(p, HMU_DST_COMMON, q->cnt, false);
+    pump_pass(p, frame, (size_t)len);
+}
+
+/* Tell the client that the module's application has started.  msg is what the
+ * module has said, radio_dualcopro_start_app() took it off the stream.  If that
+ * got lost (len 0), say the same in its place. */
+static void pump_tell_started(struct pump *p, const uint8_t *msg, size_t len)
+{
+    uint8_t frame[HMU_MAX_FRAME_ESC];
+    bool own = len == 0;
+    if (own) {
+        struct link_info li;
+        link_get(&li);
+        uint8_t hello[1 + sizeof(li.module)] = { 0x00 };
+        size_t n = strcspn(li.module, " ");
+        memcpy(hello + 1, li.module, n);
+        int rc = hmu_frame_encode(HMU_DST_COMMON, 0, hello, n + 1, frame, sizeof(frame));
+        msg = frame;
+        len = rc < 0 ? 0 : (size_t)rc;
+    }
+    if (!len || io_write_all(p->master_fd, msg, len, 2000) < 0) {
+        fprintf(stderr, "shim: client could not be told about the module restart\n");
+        return;
+    }
+    pump_dump(p, own ? "rx (from bmcond)" : "rx", msg, (ssize_t)len);
+    if (own) return;
+    cap_dump("RX", msg, (ssize_t)len);
+    link_count_rx(len, 0);
+}
+
+/* --start-app: make the client set the module up (again).  ev is NULL if the
+ * application has not just been started. */
+static void pump_set_up(struct pump *p, const radio_start_event_t *ev)
+{
+    const struct hmip_command *q = hmip_setup_question(&p->setup);
+    if (ev || !q) pump_tell_started(p, ev ? ev->frame : NULL, ev ? ev->len : 0);
+    if (q) pump_ask_again(p, q);
+}
+
+/* The transport is connected: get the module ready, then let bytes through. */
+static void pump_start(struct pump *p)
+{
+    radio_start_event_t ev = {0};
+
+    pump_end_hold(p);           /* from before: too late for that */
+    if (p->start_app && pump_start_module(p, &ev) < 0) {
+        if (g_stop) return;
+        const char *why = ev.found[0] ? "module does not leave its bootloader"
+                                      : "module does not answer";
+        fprintf(stderr, "shim: %s — next attempt in %d s\n",
+                why, PUMP_START_RETRY_MS / 1000);
+        p->failed = true;
+        /* It has been reset, or it may have been.  The next attempt may find the
+         * application running; the client still has to be told. */
+        p->state_lost = true;
+        p->start_at = mono_ms() + PUMP_START_RETRY_MS;
+        /* only the reason; the transport may have reported a loss meanwhile */
+        link_move(LINK_STARTING, LINK_STARTING, why);
+        return;
+    }
+    p->failed = p->fresh = p->reset_seen = false;
+    p->start_at = 0;
+    hmu_decoder_init(&p->watch, watch_on_frame, p);
+    hmu_decoder_init(&p->to_client, on_frame_for_client, p);
+
+    if (p->start_app && p->bidcos_only) {
+        /* HMIPServer would ask its first question and get no answer.  Trying
+         * again is no use: whatever can change this (an update, a reset, a new
+         * connection) gets us here anyway. */
+        fprintf(stderr, "shim: ERROR — the module's firmware (Co_CPU_App) knows BidCoS "
+                "only, HMIPServer needs DualCoPro_App: update the module's firmware\n");
+        p->state_lost = true;
+        p->start_at = UINT64_MAX;
+        link_move(LINK_STARTING, LINK_STARTING,
+                  "the module's firmware knows BidCoS only, it needs an update");
+        return;
+    }
+    /* If HMIPServer has to begin again, it does not wait for the answers to its
+     * earlier commands any more.  One of them, a telegram, would keep the module
+     * busy for five seconds, and HMIPServer would not get through. */
+    if (p->start_app && (ev.started || p->state_lost || hmip_setup_running(&p->setup)))
+        pump_drop_waiting(p);
+
+    pump_publish(p);            /* first: whoever waits for "ready" opens it at once */
+    if (!link_move(LINK_STARTING, LINK_UP, NULL)) {
+        /* Lost again in the meantime, before the client could be told. */
+        if (ev.started) p->state_lost = true;
+        return;
+    }
+    if (p->dropped)
+        fprintf(stderr, "shim: %zu bytes from the client were dropped, the module "
+                "was not reachable\n", p->dropped);
+    p->dropped = 0;
+
+    if (!p->start_app) return;
+
+    pump_look_for_client(p);
+    if (p->client && (ev.started || p->state_lost || hmip_setup_running(&p->setup))) {
+        pump_set_up(p, ev.started ? &ev : NULL);
+        hmip_setup_begins(&p->setup, mono_ms());
+    }
+    p->state_lost = false;
+}
+
+/* Module → client.  Returns -1 if the transport is gone. */
+static int pump_from_module(struct pump *p)
+{
+    uint8_t buf[2048];
+    ssize_t n = read(p->t->fd, buf, sizeof(buf));
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+    if (n <= 0) {
+        const char *why = n < 0 ? strerror(errno) : "connection closed";
+        fprintf(stderr, "shim: transport read returned %zd (%s) — reconnect\n", n, why);
+        return pump_connect(p, why);
+    }
+    cap_dump("RX", buf, n);
+
+    if (p->start_app) {
+        hmu_decoder_feed(&p->watch, buf, (size_t)n);
+        if (p->reset_seen) {
+            /* Not for the client: it cannot leave the bootloader anyway, and it
+             * will be told once the application is running again. */
+            fprintf(stderr, "shim: module was reset — starting its application\n");
+            p->reset_seen = p->failed = false;
+            p->state_lost = true;
+            p->start_at = 0;
+            link_move(LINK_UP, LINK_STARTING, "module was reset");
+            link_count_rx(0, (size_t)n);
+            pump_dump(p, "dropped rx", buf, n);
+            return 0;
         }
     }
 
-    fprintf(stderr, "shim: raw-uart PTY %s%s%s <-> transport %s (%s)\n",
-            slave_name,
-            (link_path && link_path[0]) ? " <- " : "",
-            (link_path && link_path[0]) ? link_path : "",
-            t->target, t->label);
+    /* Look again right now: for a client that left since the last poll() these
+     * bytes would stay behind and greet the next one. */
+    pump_look_for_client(p);
+    bool pass = link_get_state() == LINK_UP && !(pty_events(p) & POLLHUP);
+    if (pass && io_write_all(p->master_fd, buf, (size_t)n, 2000) < 0) {
+        /* Bounded back-pressure as above, for a client that does not read. */
+        fprintf(stderr, "shim: pty write (%zd bytes dropped): %s\n", n, strerror(errno));
+        pass = false;
+    }
+    if (pass && p->start_app) hmu_decoder_feed(&p->to_client, buf, (size_t)n);
+    link_count_rx(pass ? (size_t)n : 0, pass ? 0 : (size_t)n);
+    pump_dump(p, pass ? "rx" : "dropped rx", buf, n);
+    return 0;
+}
 
+/* Firmware update requested through the API?  It runs in this thread, so
+ * nothing else touches the transport meanwhile. */
+static int pump_flash(struct pump *p)
+{
+    pthread_mutex_lock(&g_flash_mu);
+    int do_flash = g_flash_request;
+    if (do_flash) g_flash_request = 0;
+    pthread_mutex_unlock(&g_flash_mu);
+    if (!do_flash) return 0;
+
+    FILE *busy = fopen("/var/run/bmcd-flash-busy", "w");
+    if (busy) { fprintf(busy, "%ld\n", (long)time(NULL)); fclose(busy); }
+    link_set(LINK_STARTING, "firmware update");
+    run_inline_flash(p->t);
+    unlink("/var/run/bmcd-flash-busy");
+    pthread_mutex_lock(&g_flash_mu);
+    bool untouched = g_flash_status == 2;
+    pthread_cond_broadcast(&g_flash_done_cv);
+    pthread_mutex_unlock(&g_flash_mu);
+
+    if (!untouched) p->state_lost = true;
+    p->start_at = 0;
+    if (p->t->fd >= 0) return 0;
+    /* Re-open failed mid-flash, e.g. the USB device dropped during the reset
+     * pulse.  Nothing would ever watch the transport again. */
+    fprintf(stderr, "shim: transport down after inline-flash — reconnecting\n");
+    return pump_connect(p, "lost during the firmware update");
+}
+
+static int pump_open_pty(struct pump *p)
+{
+    int slave_fd = -1;
+    if (openpty(&p->master_fd, &slave_fd, p->slave_name, NULL, NULL) < 0) {
+        fprintf(stderr, "shim: openpty failed: %s\n", strerror(errno));
+        return -1;
+    }
+    tcgetattr(slave_fd, &p->tio);
+    cfmakeraw(&p->tio);
+    cfsetspeed(&p->tio, B115200);
+    tcsetattr(slave_fd, TCSANOW, &p->tio);
+    close(slave_fd);
+    fcntl(p->master_fd, F_SETFL, fcntl(p->master_fd, F_GETFL, 0) | O_NONBLOCK);
+    return 0;
+}
+
+static int pump_run(struct pump *p)
+{
+    if (pump_open_pty(p) < 0) return 1;
+    hmu_decoder_init(&p->watch, watch_on_frame, p);
     cap_open();
 
-    uint8_t buf[2048];
-    uint64_t tx_bytes = 0, rx_bytes = 0;
     while (!g_stop) {
-        /* Inline-flash request? Bevor wir auf select gehen. */
-        pthread_mutex_lock(&g_flash_mu);
-        int do_flash = g_flash_request;
-        if (do_flash) g_flash_request = 0;
-        pthread_mutex_unlock(&g_flash_mu);
-        if (do_flash) {
-            FILE *busy = fopen("/var/run/bmcd-flash-busy", "w");
-            if (busy) { fprintf(busy, "%ld\n", (long)time(NULL)); fclose(busy); }
-            run_inline_flash(t);
-            unlink("/var/run/bmcd-flash-busy");
-            pthread_mutex_lock(&g_flash_mu);
-            pthread_cond_broadcast(&g_flash_done_cv);
-            pthread_mutex_unlock(&g_flash_mu);
-            /* If the flash left the transport closed (re-open failed mid-flash,
-             * e.g. the USB device dropped during the reset pulse), recover it
-             * here.  Otherwise the select() below never watches t->fd again
-             * and every multimacd command is read-and-discarded forever — the
-             * whole bridge wedges until external restart. */
-            if (t->fd < 0) {
-                fprintf(stderr, "shim: transport down after inline-flash — reconnecting\n");
-                if (transport_reconnect(t) < 0) break;  /* only returns <0 on g_stop */
-            }
+        if (pump_flash(p) < 0) break;
+
+        if (atomic_exchange(&g_peer_restarted, false)) {
+            p->state_lost = true;
+            link_move(LINK_UP, LINK_STARTING, NULL);
         }
+        if (atomic_exchange(&g_peer_back, false)) {
+            /* Whatever made the last attempt fail may be over. */
+            p->failed = false;
+            p->start_at = 0;
+        }
+        if (link_get_state() == LINK_STARTING && mono_ms() >= p->start_at)
+            pump_start(p);
+        if (g_stop) break;
 
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        int maxfd = -1;
-        if (t->fd >= 0) { FD_SET(t->fd, &rfds); if (t->fd > maxfd) maxfd = t->fd; }
-        FD_SET(master_fd, &rfds); if (master_fd > maxfd) maxfd = master_fd;
-
-        struct timeval tv = {1, 0};
-        int r = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+        pump_look_for_client(p);
+        if (p->start_app && link_get_state() == LINK_UP
+            && hmip_setup_stopped(&p->setup, mono_ms())) {
+            fprintf(stderr, "shim: the client has not finished setting the module up — once more\n");
+            pump_set_up(p, NULL);
+        }
+        bool hold = p->hold.until != 0;
+        struct pollfd pfd[2] = {
+            { .fd = p->t->fd,                              .events = POLLIN },
+            { .fd = p->client && !hold ? p->master_fd : -1, .events = POLLIN },
+        };
+        int r = poll(pfd, 2, hold                         ? PUMP_POLL_HOLD_MS
+                           : !p->client                   ? PUMP_POLL_NO_CLIENT_MS
+                           : link_get_state() != LINK_UP  ? PUMP_POLL_NO_LINK_MS
+                                                          : PUMP_POLL_MS);
         if (r < 0) {
             if (errno == EINTR) continue;
-            fprintf(stderr, "shim: select: %s\n", strerror(errno));
+            fprintf(stderr, "shim: poll: %s\n", strerror(errno));
             break;
         }
+        /* The link came back while we were waiting: the module has to be
+         * started before anybody reads what it sends. */
+        if (link_get_state() == LINK_STARTING && mono_ms() >= p->start_at) continue;
 
-        /* Transport -> PTY (RX vom EFM32 nach multimacd) */
-        if (t->fd >= 0 && FD_ISSET(t->fd, &rfds)) {
-            ssize_t n = read(t->fd, buf, sizeof(buf));
-            if (n > 0) {
-                /* Full write with bounded back-pressure: a single write() to
-                 * the non-blocking PTY master silently truncates the EFM32→
-                 * multimacd stream on EAGAIN/short-write. */
-                if (io_write_all(master_fd, buf, (size_t)n, 2000) < 0)
-                    fprintf(stderr, "shim: pty write (%zd bytes dropped): %s\n",
-                            n, strerror(errno));
-                else
-                    rx_bytes += (uint64_t)n;
-                cap_dump("RX", buf, n);
-                if (verbose > 1) {
-                    fprintf(stderr, "shim: rx %zd:", n);
-                    for (ssize_t k = 0; k < n && k < 64; ++k)
-                        fprintf(stderr, " %02x", buf[k]);
-                    fprintf(stderr, "\n");
-                }
-            } else if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
-                fprintf(stderr, "shim: transport read returned %zd (%s) — reconnect\n",
-                        n, n < 0 ? strerror(errno) : "EOF");
-                transport_close(t);
-                if (transport_reconnect(t) < 0) {
-                    fprintf(stderr, "shim: reconnect failed, exiting\n");
-                    break;
-                }
-            }
-        }
-
-        /* PTY -> Transport (TX von multimacd zum EFM32) */
-        if (FD_ISSET(master_fd, &rfds)) {
-            ssize_t n = read(master_fd, buf, sizeof(buf));
-            if (n > 0 && t->fd >= 0) {
-                /* Full write with bounded back-pressure: a single write() to
-                 * a non-blocking transport (USB/TCP/UART) silently drops the
-                 * tail of a multimacd command frame on EAGAIN/short-write.
-                 * ETH's fd is blocking → fast path, back-pressure preserved. */
-                if (io_write_all(t->fd, buf, (size_t)n, 2000) < 0)
-                    fprintf(stderr, "shim: transport write (%zd bytes dropped): %s\n",
-                            n, strerror(errno));
-                else
-                    tx_bytes += (uint64_t)n;
-                cap_dump("TX", buf, n);
-                if (verbose > 1) {
-                    fprintf(stderr, "shim: tx %zd:", n);
-                    for (ssize_t k = 0; k < n && k < 64; ++k)
-                        fprintf(stderr, " %02x", buf[k]);
-                    fprintf(stderr, "\n");
-                }
-            } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EIO) {
-                /* EIO = multimacd hat slave-side noch nicht geöffnet — normal */
-                fprintf(stderr, "shim: pty read: %s\n", strerror(errno));
-            }
-        }
+        if (pfd[0].revents && pump_from_module(p) < 0) break;
+        if (p->hold.until && mono_ms() >= p->hold.until) pump_end_hold(p);
+        /* pump_from_module() may have taken long: another client by now? */
+        if (pfd[1].revents && p->client) pump_from_client(p, pty_events(p));
     }
 
+    struct link_info li;
+    link_get(&li);
     fprintf(stderr, "shim: stop — tx=%llu rx=%llu\n",
-            (unsigned long long)tx_bytes, (unsigned long long)rx_bytes);
+            (unsigned long long)li.tx_bytes, (unsigned long long)li.rx_bytes);
     if (g_cap) { fclose(g_cap); g_cap = NULL; }
-    close(master_fd);
-    if (link_path && link_path[0]) unlink(link_path);
+    close(p->master_fd);
+    if (p->published) unlink(p->link_path);
     return 0;
 }
 
@@ -600,38 +1149,49 @@ static void usage(const char *prog)
 {
     fprintf(stderr,
         "busmatic-concentrator  v" FW_VERSION_STRING "  (built " FW_BUILD_DATE ")\n"
-        "Pure userspace transport-shim for multimacd.  Replaces piVCCU's\n"
-        "hb_rf_usb_2 / hb_rf_eth / generic_raw_uart kernel-modules with a\n"
-        "userland PTY-symlink.\n"
+        "Userspace transport-shim for HomeMatic radio modules.  Replaces piVCCU's\n"
+        "hb_rf_usb_2 / hb_rf_eth / generic_raw_uart kernel modules with a PTY.\n"
         "\n"
-        "Usage: %s -U|-t|-N|-E <spec> --raw-uart=<linkpath> [options]\n"
+        "Usage: %s -U|-t|-N|-E <spec> --raw-uart=PATH [options]\n"
         "\n"
-        "Transport (genau eines — optional, Default `-U 1b1f:c020`):\n"
-        "  -t DEV               Lokales UART-Device (z.B. /dev/ttyAMA0)\n"
-        "  -N HOST:PORT         TCP-Connect (z.B. 127.0.0.1:5000 zu ser2net)\n"
-        "  -U VID:PID           libusb-direct (Default: 1b1f:c020 = HmIP-RFUSB)\n"
-        "  -E HOST[:PORT]       UDP/hb_rf_eth-Box (Default-Port 3008)\n"
+        "Transport (exactly one, default `-U 1b1f:c020`):\n"
+        "  -t DEV               local UART device (e.g. /dev/ttyAMA0)\n"
+        "  -b BAUD              its speed                  (default: 115200)\n"
+        "  -N HOST:PORT         TCP (e.g. 127.0.0.1:5000 for ser2net)\n"
+        "  -U VID:PID           USB through libusb (1b1f:c020 = HmIP-RFUSB)\n"
+        "  -E HOST[:PORT]       HB-RF-ETH box, UDP (default port 3008)\n"
         "\n"
-        "PTY-shim (Pflicht):\n"
-        "  --raw-uart=PATH      PTY-slave als Symlink unter PATH (z.B.\n"
-        "                       /dev/raw-uart).  multimacd öffnet diesen Pfad.\n"
+        "PTY (required):\n"
+        "  --raw-uart=PATH      Symlink to the PTY, e.g. /dev/raw-uart.  multimacd or\n"
+        "                       HMIPServer opens this path.  It appears as soon as the\n"
+        "                       module can be used.\n"
+        "  --start-app          Keep the module's application running: start it from\n"
+        "                       the bootloader now, after every reconnect and after\n"
+        "                       every reset of the module.  For HMIPServer directly on\n"
+        "                       the PTY; do not use it with multimacd, which starts the\n"
+        "                       module itself.\n"
         "\n"
-        "Identitäts-Snapshot (für confgen + JSON-API):\n"
-        "  -H HMID              3-byte hex                 (default: 32f1df)\n"
-        "  -S SERIAL            10 ASCII chars             (default: BMC0000001)\n"
+        "Identity snapshot (for confgen and the JSON API):\n"
+        "  -H HMID              3 bytes hex                (default: 32f1df)\n"
+        "  -S SERIAL            10 ASCII characters        (default: BMC0000001)\n"
         "  -F FW                M.m.p                      (default: 2.8.6)\n"
-        "  -G SGTIN             24 hex chars (12 bytes)\n"
+        "  -G SGTIN             24 hex digits (12 bytes)\n"
         "\n"
-        "Konfig + Logging:\n"
-        "  -C                   confgen emit: schreibt /etc/config/rfd.conf +\n"
-        "                       /var/run/bmcd-config.json (Backup *.bmcd-pre).\n"
-        "  -D                   confgen dry-run.\n"
-        "  -B                   opt-in: EFM in Bootloader zwingen vor\n"
-        "                       multimacd-Handoff (recovery-tool für\n"
-        "                       hängende App-States — kein Production-Default).\n"
+        "Configuration and logging:\n"
+        "  -C                   confgen: write /etc/config/rfd.conf and\n"
+        "                       /var/run/bmcd-config.json (backup *.bmcd-pre)\n"
+        "  -D                   confgen dry-run\n"
+        "  -B                   Force the module into its bootloader once before the\n"
+        "                       PTY appears (recovery tool, not for normal use)\n"
         "  -v                   verbose\n"
-        "  -V                   very verbose (raw byte hex-dump in shim).\n"
-        "  -h                   help\n",
+        "  -V                   very verbose (hex dump of all bytes)\n"
+        "  -h                   this help\n"
+        "\n"
+        "Environment:\n"
+        "  BMCOND_API_BIND      Address the API and web interface listen on, port 9126\n"
+        "                       (default: 127.0.0.1).  There is no login, and the API can\n"
+        "                       change the configuration and update the module's\n"
+        "                       firmware.  Use 0.0.0.0 only in a trusted network.\n",
         prog);
 }
 
@@ -666,9 +1226,11 @@ int main(int argc, char *argv[])
     int      conf_emit    = 0;
     int      conf_dry     = 0;
     int      force_bl     = 0;
+    int      start_app    = 0;
 
     static struct option long_opts[] = {
-        { "raw-uart", required_argument, 0, 0x102 },
+        { "raw-uart",  required_argument, 0, 0x102 },
+        { "start-app", no_argument,       0, 0x103 },
         { 0, 0, 0, 0 }
     };
 
@@ -777,6 +1339,7 @@ int main(int argc, char *argv[])
         case 0x102:
             snprintf(raw_uart_link, sizeof(raw_uart_link), "%s", optarg);
             break;
+        case 0x103: start_app = 1; break;
         case 'h': usage(argv[0]); return 0;
         default:  usage(argv[0]); return 2;
         }
@@ -799,6 +1362,12 @@ int main(int argc, char *argv[])
     signal(SIGINT,  on_signal);
     signal(SIGTERM, on_signal);
     signal(SIGPIPE, SIG_IGN);
+
+    /* A symlink left behind by a killed instance points to a PTY that is gone,
+     * or belongs to somebody else by now.  Whoever waits for the path must not
+     * find it before the module can be used. */
+    struct stat lst;
+    if (lstat(raw_uart_link, &lst) == 0 && S_ISLNK(lst.st_mode)) unlink(raw_uart_link);
 
     /* Early API-Start — JSON-API ist verfügbar bevor (potenziell lange
      * retryende) Transport-Setup beginnt. */
@@ -841,14 +1410,18 @@ int main(int argc, char *argv[])
         api_shutdown();
         return 1;
     }
-    if (transport_open(t) < 0) {
-        fprintf(stderr, "CONC: transport_open(%s) failed: %s — retry...\n",
-                t->target, strerror(errno));
-        if (transport_reconnect(t) < 0) {
-            transport_free(t);
-            api_shutdown();
-            return 1;
-        }
+    struct pump pump = {
+        .t          = t,
+        .link_path  = raw_uart_link,
+        .verbose    = verbose + (very_verbose ? 1 : 0),
+        .start_app  = start_app,
+        .master_fd  = -1,
+    };
+    t->on_link = on_transport_link;
+    if (pump_connect(&pump, NULL) < 0) {
+        transport_free(t);
+        api_shutdown();
+        return 1;
     }
 
     /* Hardware-Identifikation (vor multimacd-Übergabe).
@@ -881,6 +1454,8 @@ int main(int argc, char *argv[])
     if (conf_emit) {
         fprintf(stderr, "CONC: boot-to-app probe (for confgen)\n");
         if (radio_dualcopro_boot_to_app(t->fd, app_tag, sizeof(app_tag)) == 0) {
+            link_note_module(app_tag, false);
+            pump.fresh = false;     /* no reset pending, --start-app need not wait */
             const char *fw_hint = radio_dualcopro_tag_incompatible_hint(app_tag);
             if (fw_hint) {
                 fprintf(stderr, "CONC: ERROR — %s\n", fw_hint);
@@ -916,6 +1491,11 @@ int main(int argc, char *argv[])
                             probed_sgtin_valid ? sgtin_hex : NULL),
                         (int)probed_hw);
                 }
+                /* The first thing HMIPServer asks here is the version, as it is the
+                 * SGTIN at the other part.  Should it happen to use the counter
+                 * of our last question, it has to get the right answer. */
+                uint8_t again[3];
+                copro_query_app_version(t->fd, again, 0);
             } else if (strstr(app_tag, "Co_CPU_App")) {
                 probed_hw = COPRO_HW_HM_MOD_RPI_PCB;
                 probed_hw_valid = true;
@@ -1030,7 +1610,7 @@ int main(int argc, char *argv[])
     fprintf(stderr, "CONC: started v" FW_VERSION_STRING "  raw-uart=%s\n",
             raw_uart_link);
 
-    int rc = run_raw_uart_shim(t, raw_uart_link, verbose + (very_verbose ? 1 : 0));
+    int rc = pump_run(&pump);
 
     transport_free(t);
     api_shutdown();

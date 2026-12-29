@@ -12,11 +12,9 @@
  *   - cmd=4 bleibt piVCCU-konform (pure HW-Pulse, kein flash-side-effect)
  *   - Nach close: Modul kommt automatisch wieder in App-Mode
  *
- * Spec-Quelle: docs/reply_from_rfnethm_2026-05-08_reset_api.md
- *
  * CLI-Form (concentrator): `-R rfnethm=host[:port]`
  *   Default: HTTP-Port 80, UDP-Port 3008
- *   Beispiel: -R rfnethm=rfnethm-DE54.local
+ *   Beispiel: -R rfnethm=rfnethm.local
  *
  * Lizenz: GPL-2.0-or-later
  */

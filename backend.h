@@ -4,7 +4,7 @@
  * Ein `backend` ist eine Composite-Instanz die einen konkreten USB-Stick,
  * UART-HAT-Pin, TCP-Tunnel oder RS485-Bus an einer bestimmten Adresse
  * repräsentiert. Mehrere Backends können in einem bmcd-Prozess parallel
- * laufen (v0.3.x Ziel) — siehe memory/architecture_v3_multi_backend.md.
+ * laufen (v0.3.x Ziel).
  *
  * Lifecycle:
  *   backend_new(...)          — composite anlegen

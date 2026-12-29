@@ -22,8 +22,6 @@
  * Loader zieht die Soll-Version mit Regex aus dem Filename — NICHT
  * aus dem Inhalt.  Reicht für Skip-wenn-Equal-Logik.
  *
- * Spec: docs/copro_update_protocol_re_2026-05-08.md
- *
  * Lizenz: GPL-2.0-or-later
  */
 

@@ -31,8 +31,19 @@
 #include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+
+/* gettimeofday() for time limits: setting the clock does not change it.  A
+ * Raspberry Pi does that shortly after it has booted. */
+static inline void mono_timeval(struct timeval *tv)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    tv->tv_sec  = ts.tv_sec;
+    tv->tv_usec = ts.tv_nsec / 1000;
+}
 
 static inline int io_write_all(int fd, const void *buf, size_t len, int timeout_ms)
 {

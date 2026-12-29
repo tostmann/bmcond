@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* transport_rfnethm.c — RFNETHM-Box-Transport (eth + HTTP-API-Lifecycle)
  *
- * Spec-Quelle: docs/reply_from_rfnethm_2026-05-08_reset_api.md
- *
  * Lizenz: GPL-2.0-or-later
  */
 

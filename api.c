@@ -8,7 +8,8 @@
  *
  * Endpoints:
  *   GET  /                  — embedded SPA (HTML+JS, calls the API below)
- *   GET  /api/health
+ *   GET  /api/health        — "ok" as long as this process runs, says nothing about the module
+ *   GET  /api/ready         — 200 if the module can be reached, else 503; body = link state
  *   GET  /api/status        — live stats + backends/endpoints from /var/run/bmcd-config.json
  *   GET  /api/config        — current persistent config
  *   POST /api/config        — { "transport": "...", "bidcos": "...", "hmip": "...", "extra": "..." }
@@ -25,6 +26,7 @@
 
 #include "api.h"
 #include "copro_query.h"
+#include "linkstate.h"
 #include "radio_dualcopro.h"
 #include "radio_id.h"
 #include "sources.h"
@@ -40,6 +42,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -52,6 +55,7 @@
 #include <unistd.h>
 
 #define API_DEFAULT_PORT  9126
+#define API_DEFAULT_BIND  "127.0.0.1"
 #define RING_SIZE         256
 #define DATA_CAP          64
 
@@ -78,7 +82,7 @@ static struct {
     pthread_mutex_t     sources_lock;
     pthread_t           accept_thread;
     int                 accept_thread_started;
-    volatile int        accept_thread_stop;
+    atomic_int          accept_thread_stop;
 } g = { .listen_fd = -1,
         .ring_lock    = PTHREAD_MUTEX_INITIALIZER,
         .sources_lock = PTHREAD_MUTEX_INITIALIZER };
@@ -127,23 +131,18 @@ int api_init(const struct api_context *ctx)
     struct sockaddr_in sa = {0};
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
-    /* Bind address: default 0.0.0.0 (back-compat — both the HAOS AddOn ingress
-     * and the standalone host-network setup reach :9126 from off-host).  Set
-     * BMCOND_API_BIND=127.0.0.1 to restrict the API to loopback.  SECURITY:
-     * the state-changing endpoints (POST /api/reload → SIGTERM self, POST
-     * /api/firmware/flash, POST /api/config, PUT/DELETE /api/sources) are
-     * UNAUTHENTICATED — when :9126 is reachable beyond a trusted reverse
-     * proxy, set this to loopback. */
+    /* Loopback unless told otherwise.  There is no login, and the API can stop
+     * the daemon, change its configuration and flash the radio module (POST
+     * /api/reload, /api/config, /api/firmware/flash, PUT/DELETE /api/sources),
+     * so opening it to the network has to be a decision: BMCOND_API_BIND=0.0.0.0,
+     * or the address of the interface a reverse proxy connects to. */
     const char *bind_addr = getenv("BMCOND_API_BIND");
-    if (bind_addr && *bind_addr) {
-        if (inet_pton(AF_INET, bind_addr, &sa.sin_addr) != 1) {
-            fprintf(stderr,
-                    "api: invalid BMCOND_API_BIND '%s' — using 0.0.0.0\n", bind_addr);
-            sa.sin_addr.s_addr = htonl(INADDR_ANY);
-            bind_addr = NULL;
-        }
-    } else {
-        sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!bind_addr || !*bind_addr) bind_addr = API_DEFAULT_BIND;
+    if (inet_pton(AF_INET, bind_addr, &sa.sin_addr) != 1) {
+        fprintf(stderr, "api: invalid BMCOND_API_BIND '%s' — using %s\n",
+                bind_addr, API_DEFAULT_BIND);
+        bind_addr = API_DEFAULT_BIND;
+        inet_pton(AF_INET, bind_addr, &sa.sin_addr);
     }
     if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
         fprintf(stderr, "api: bind(:%d) failed: %s\n", port, strerror(errno));
@@ -173,8 +172,7 @@ int api_init(const struct api_context *ctx)
         }
     }
 
-    fprintf(stderr, "API: listening on %s:%d\n",
-            (bind_addr && *bind_addr) ? bind_addr : "0.0.0.0", port);
+    fprintf(stderr, "API: listening on %s:%d\n", bind_addr, port);
 
     /* Background-Accept-Thread: macht die JSON-API unabhängig vom Main-Loop.
      * Ohne diesen Thread würde die API tot bleiben solange der main thread
@@ -407,7 +405,7 @@ static const char WEBUI_HTML[] =
 "</main>\n"
 "<footer class=\"busmatic-footer\">\n"
 "<span>busmatic &middot; bmcond &middot; HomeMatic-RF</span>\n"
-"<span>API: <code>/api/sources</code> &middot; <code>/api/discover</code> &middot; <code>/api/effective</code> &middot; <code>/api/status</code> &middot; <code>/api/reload</code></span>\n"
+"<span>API: <code>/api/sources</code> &middot; <code>/api/discover</code> &middot; <code>/api/effective</code> &middot; <code>/api/status</code> &middot; <code>/api/ready</code> &middot; <code>/api/reload</code></span>\n"
 "</footer>\n"
 "<div id=\"modal-bg\" class=\"modal-bg\"><div class=\"modal\">\n"
 "<h2>Neue Quelle hinzuf&uuml;gen</h2>\n"
@@ -450,8 +448,15 @@ static const char WEBUI_HTML[] =
 "  const fr=(st.stats&&st.stats.frames_logged)||0;\n"
 "  $('#brand-frames').innerHTML='frames: <b>'+fr+'</b>';\n"
 "  const pill=$('#brand-status');\n"
-"  if(tp){pill.className='status-pill status-pill-ok';pill.textContent='RUNNING';}\n"
-"  else{pill.className='status-pill status-pill-grey';pill.textContent='IDLE';}\n"
+"  const lk=st.link||{};\n"
+"  pill.title=lk.reason||'';\n"
+"  if(!tp){pill.className='status-pill status-pill-grey';pill.textContent='IDLE';}\n"
+"  else if(lk.state==='up'){pill.className='status-pill status-pill-ok';pill.textContent='RUNNING';}\n"
+"  else{pill.className='status-pill status-pill-warn';pill.textContent=lk.state==='starting'?'STARTING':'NO LINK';}\n"
+"}\n"
+"async function refreshStatus(){\n"
+"  try{state.status=await fetch('api/status',{cache:'no-store'}).then(r=>r.json());}catch(_){state.status=null;}\n"
+"  updateNavbar();\n"
 "}\n"
 "async function fetchAll(){\n"
 "  banner('info','Lade Status\\u2026');\n"
@@ -701,6 +706,7 @@ static const char WEBUI_HTML[] =
 "$('#addform').onsubmit=onAddSubmit;\n"
 "$('#selfurl').textContent=location.host;\n"
 "fetchAll();\n"
+"setInterval(refreshStatus,5000);\n"
 "</script></body></html>\n";
 
 static void handle_root(int fd, const char *ingress_path)
@@ -746,9 +752,53 @@ static void handle_root(int fd, const char *ingress_path)
 
 static void handle_health(int fd) { send_text(fd, 200, "OK", "ok"); }
 
+/* State of the path to the radio module, see linkstate.h.  Times in seconds,
+ * null = not applicable. */
+static void add_seconds(cJSON *o, const char *key, int64_t ms)
+{
+    if (ms < 0) cJSON_AddNullToObject(o, key);
+    else        cJSON_AddNumberToObject(o, key, (double)(ms / 100) / 10.0);
+}
+
+static cJSON *link_json(const struct link_info *li)
+{
+    cJSON *o = cJSON_CreateObject();
+    if (!o) return NULL;
+    cJSON_AddStringToObject(o, "state",  link_state_name(li->state));
+    add_seconds            (o, "for_s",  (int64_t)li->since_ms);
+    cJSON_AddStringToObject(o, "reason", li->reason);
+    cJSON_AddBoolToObject  (o, "client", li->client);
+    cJSON_AddStringToObject(o, "module", li->module);
+    cJSON_AddNumberToObject(o, "module_starts", li->module_starts);
+    cJSON_AddNumberToObject(o, "losses",        li->losses);
+    add_seconds            (o, "last_rx_s",     li->last_rx_ms);
+    add_seconds            (o, "unanswered_s",  li->unanswered_ms);
+    cJSON_AddNumberToObject(o, "rx_bytes",      (double)li->rx_bytes);
+    cJSON_AddNumberToObject(o, "tx_bytes",      (double)li->tx_bytes);
+    cJSON_AddNumberToObject(o, "rx_discarded",  (double)li->rx_discarded);
+    cJSON_AddNumberToObject(o, "tx_discarded",  (double)li->tx_discarded);
+    return o;
+}
+
+/* GET /api/ready — for container health checks and for whoever supervises the
+ * client.  A client that is not attached does not make bmcond "not ready". */
+static void handle_ready(int fd)
+{
+    struct link_info li;
+    link_get(&li);
+    cJSON *o = link_json(&li);
+    char *out = o ? cJSON_PrintUnformatted(o) : NULL;
+    cJSON_Delete(o);
+    if (!out) { send_text(fd, 500, "INTERNAL", "oom"); return; }
+    if (li.state == LINK_UP) send_json(fd, 200, "OK", out, strlen(out));
+    else                     send_json(fd, 503, "SERVICE UNAVAILABLE", out, strlen(out));
+    free(out);
+}
+
 /* Build status JSON. Skeleton:
  * { "version": "...", "build_date": "...", "uptime_s": N,
  *   "stats": { rx_bidcos, rx_hmip, rx_common, tx_replies, dropped },
+ *   "link": { ... as in /api/ready ... },
  *   "config_snapshot": { ... },
  *   "config_json_raw": "<contents of /var/run/bmcd-config.json or null>" }
  *
@@ -768,10 +818,19 @@ static void handle_status(int fd)
     json_esc(hbuf, sizeof(hbuf), g.ctx.cfg_hmip);
     json_esc(xbuf, sizeof(xbuf), g.ctx.cfg_extra);
 
+    struct link_info li;
+    link_get(&li);
+    cJSON *lo = link_json(&li);
+    char *link_raw = lo ? cJSON_PrintUnformatted(lo) : NULL;
+    cJSON_Delete(lo);
+
     /* allocate output: cfg_raw is already JSON, embed verbatim */
     size_t cap = 4096 + cfg_raw_n;
     char *out = malloc(cap);
-    if (!out) { free(cfg_raw); send_text(fd, 500, "INTERNAL", "oom"); return; }
+    if (!out) {
+        free(cfg_raw); free(link_raw);
+        send_text(fd, 500, "INTERNAL", "oom"); return;
+    }
 
     /* Lean-mode (multimacd-shim): bmcond zählt keine Frames mehr — die
      * Mac-Layer-Statistik liegt in multimacd.  stats-Block wird leer
@@ -784,6 +843,7 @@ static void handle_status(int fd)
           "\"stats\":{"
             "\"frames_logged\":%u"
           "},"
+          "\"link\":%s,"
           "\"config_snapshot\":{"
             "\"transport\":\"%s\","
             "\"bidcos\":\"%s\","
@@ -794,10 +854,12 @@ static void handle_status(int fd)
         "}",
         FW_VERSION_STRING, FW_BUILD_DATE, (unsigned long long)up_s,
         g.ring_total,
+        link_raw ? link_raw : "null",
         tbuf, lbuf, hbuf, xbuf,
         cfg_raw ? cfg_raw : "null");
 
     free(cfg_raw);
+    free(link_raw);
 
     if (n < 0 || (size_t)n >= cap) { free(out); send_text(fd, 500, "INTERNAL", "fmt"); return; }
     send_json(fd, 200, "OK", out, (size_t)n);
@@ -1550,6 +1612,12 @@ static void handle_effective(int fd)
     cJSON *stats = cJSON_AddObjectToObject(root, "stats");
     cJSON_AddNumberToObject(stats, "frames_logged", g.ring_total);
 
+    /* "link" — is the module reachable right now?  Everything below comes from
+     * the inventory taken when bmcond started. */
+    struct link_info li;
+    link_get(&li);
+    cJSON_AddItemToObject(root, "link", link_json(&li));
+
     /* "slots" — current slot assignment from sources.json. */
     pthread_mutex_lock(&g.sources_lock);
     char slot_b[BMCOND_SOURCE_ID_MAX], slot_h[BMCOND_SOURCE_ID_MAX];
@@ -1609,8 +1677,7 @@ static void handle_effective(int fd)
              *   auch auf CC1101-only-Hardware (HM-MOD-RPI-PCB), und USB-
              *   Layer-Probes (GET_ADAPTER_MIC, SEND_PROTOCOL_FRAME) liefern
              *   identische Antworten egal ob CC1200 vorhanden ist.  Belegt
-             *   im hmip_probe-Dual-Stick-Test, siehe memory
-             *   `hmip_probe_dual_stick_result.md`.  Hardware-Differenzierer
+             *   mit hmip_probe an zwei Sticks.  Hardware-Differenzierer
              *   ist nur am echten RF-TX messbar.
              *
              *   Lean-Mode: bmcond zählt keine Frames mehr (Mac-Layer in
@@ -1631,10 +1698,11 @@ static void handle_effective(int fd)
             if (verified_bidcos) cJSON_AddItemToArray(verified, cJSON_CreateString("bidcos"));
             if (verified_hmip)   cJSON_AddItemToArray(verified, cJSON_CreateString("hmip"));
 
-            /* connected: simple proxy = boot probe completed successfully
-             * (Modul meldet irgendeine Application, auch inkompatible). */
+            /* connected: the module reported an application at start-up (any,
+             * even an incompatible one) and the transport still has it. */
             cJSON_AddBoolToObject(dst, "connected",
-                                  *atag != 0 && strstr(atag, "App") != NULL);
+                                  strstr(atag, "App") != NULL &&
+                                  (li.state == LINK_UP || li.state == LINK_STARTING));
 
             cJSON_AddItemToArray(out_backends, dst);
         }
@@ -2117,6 +2185,8 @@ void api_handle_accept(void)
         handle_root(cfd, r.ingress_path);
     } else if (!strcmp(r.method, "GET") && !strcmp(r.path, "/api/health")) {
         handle_health(cfd);
+    } else if (!strcmp(r.method, "GET") && !strcmp(r.path, "/api/ready")) {
+        handle_ready(cfd);
     } else if (!strcmp(r.method, "GET") && !strcmp(r.path, "/api/status")) {
         handle_status(cfd);
     } else if (!strcmp(r.method, "GET") && !strcmp(r.path, "/api/config")) {

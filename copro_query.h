@@ -5,7 +5,6 @@
  * Versions-Probe gegen ein Modul am offenen UART/USB-fd, OHNE Mode-Switch
  * und OHNE Schreiben in Modul-Flash.
  *
- * Spec: docs/copro_update_protocol_re_2026-05-08.md
  *   Common-Subsystem (dst=0xFE):
  *     cmd=0x01 getIdentify  → ASCII-Tag (mode-agnostic)
  *     cmd=0x04 getSGTIN     → 12 Bytes SGTIN (mode-agnostic)

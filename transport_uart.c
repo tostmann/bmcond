@@ -74,6 +74,7 @@ static const struct transport_ops uart_ops = {
     .open  = uart_open_op,
     .close = uart_close_op,
     .free  = uart_free_op,
+    .local = true,
 };
 
 struct transport *transport_uart_new(const char *device, int baud)

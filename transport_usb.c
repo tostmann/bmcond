@@ -61,6 +61,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,6 +103,8 @@
 #define USB_BULK_RX_BUF         512
 #define USB_BULK_RX_TIMEOUT_MS  200
 #define USB_BULK_TX_TIMEOUT_MS  1000
+#define USB_MAX_RX_ERRORS       100     /* in a row, 10 ms apart ≈ 1 s */
+#define USB_MAX_TX_STALLS       5       /* timeouts in a row without progress */
 
 /* ── Probe-Tabelle ──────────────────────────────────────────────────── */
 
@@ -162,13 +165,14 @@ struct usb_priv {
     uint16_t               ep_in_max_pkt;        /* für FTDI-Status-Byte-Stripping */
     int                    iface;
     int                    detached_kernel;
+    int                    missing;              /* reported once per absence */
 
     /* Bridge-State */
     int                    sv_app;
     int                    sv_worker;
     pthread_t              rx_tid, tx_tid;
     int                    rx_running, tx_running;
-    volatile int           stop_flag;
+    atomic_int             stop_flag;
 };
 
 /* ── CP210x setup ───────────────────────────────────────────────────── */
@@ -431,38 +435,56 @@ static int ftdi_strip_status_bytes(uint8_t *buf, int got, int max_pkt)
     return dst;
 }
 
+/* The device is gone or no longer usable.  Closing the worker side of the
+ * socketpair is the only way to tell the reader: it gets EOF, closes the
+ * transport and reopens it.  Merely ending a thread would leave a transport
+ * that looks fine and does nothing. */
+static void usb_link_lost(struct usb_priv *p, const char *what, int r)
+{
+    if (!p->stop_flag)
+        fprintf(stderr, "USB: %s: %s — giving up on this connection\n",
+                what, libusb_error_name(r));
+    p->stop_flag = 1;
+    shutdown(p->sv_worker, SHUT_RDWR);
+}
+
 static void *rx_thread(void *arg)
 {
     struct usb_priv *p = arg;
     uint8_t buf[USB_BULK_RX_BUF];
+    int errors = 0;
     while (!p->stop_flag) {
         int got = 0;
         int r = libusb_bulk_transfer(p->handle, p->ep_in,
                                      buf, sizeof(buf),
                                      &got, USB_BULK_RX_TIMEOUT_MS);
         if (p->stop_flag) break;
-        if (r == LIBUSB_ERROR_TIMEOUT) continue;
-        if (r == LIBUSB_ERROR_NO_DEVICE || r == LIBUSB_ERROR_PIPE) {
-            shutdown(p->sv_worker, SHUT_RDWR);
-            break;
-        }
-        if (r < 0) { usleep(10 * 1000); continue; }
 
+        /* A transfer that times out can still have received data: the timeout
+         * runs from its start, so it may strike between two packets of the
+         * same frame.  libusb reports what it got ("do not assume that timeout
+         * conditions indicate a complete lack of I/O") — it must not be lost. */
         if (got > 0 && p->chip == CHIP_FTDI) {
             got = ftdi_strip_status_bytes(buf, got, p->ep_in_max_pkt);
         }
-        if (got > 0) {
-            ssize_t off = 0;
-            while (off < got && !p->stop_flag) {
-                ssize_t w = write(p->sv_worker, buf + off, got - off);
-                if (w < 0) {
-                    if (errno == EINTR) continue;
-                    p->stop_flag = 1;
-                    break;
-                }
-                off += w;
+        ssize_t off = 0;
+        while (off < got && !p->stop_flag) {
+            ssize_t w = write(p->sv_worker, buf + off, got - off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                p->stop_flag = 1;           /* reader has closed its side */
+                break;
             }
+            off += w;
         }
+
+        if (r == 0 || r == LIBUSB_ERROR_TIMEOUT) { errors = 0; continue; }
+        if (r == LIBUSB_ERROR_NO_DEVICE || r == LIBUSB_ERROR_PIPE ||
+            ++errors >= USB_MAX_RX_ERRORS) {
+            usb_link_lost(p, "bulk IN failed", r);
+            break;
+        }
+        usleep(10 * 1000);
     }
     return NULL;
 }
@@ -478,16 +500,21 @@ static void *tx_thread(void *arg)
             if (errno == EINTR || errno == EAGAIN) continue;
             break;
         }
-        int off = 0;
+        int off = 0, stalled = 0;
         while (off < n && !p->stop_flag) {
             int sent = 0;
             int r = libusb_bulk_transfer(p->handle, p->ep_out,
                                          buf + off, (int)(n - off),
                                          &sent, USB_BULK_TX_TIMEOUT_MS);
-            if (r == 0 && sent > 0) { off += sent; continue; }
-            if (r == LIBUSB_ERROR_TIMEOUT) continue;
-            fprintf(stderr, "USB: bulk OUT failed: %s\n", libusb_error_name(r));
-            p->stop_flag = 1;
+            /* Counts after a timeout, too — sending it again would duplicate
+             * bytes in the middle of a frame. */
+            off += sent;
+            if (r == 0 && sent > 0) { stalled = 0; continue; }
+            if (r == LIBUSB_ERROR_TIMEOUT) {
+                stalled = sent > 0 ? 0 : stalled + 1;
+                if (stalled < USB_MAX_TX_STALLS) continue;
+            }
+            usb_link_lost(p, "bulk OUT failed", r);
             break;
         }
     }
@@ -512,10 +539,14 @@ static int usb_open_op(struct transport *t)
                                                  (uint16_t)p->vid,
                                                  (uint16_t)p->pid);
     if (!p->handle) {
-        fprintf(stderr, "USB: %04x:%04x not found / no permission\n", p->vid, p->pid);
+        if (!p->missing)
+            fprintf(stderr, "USB: %04x:%04x not found / no permission\n", p->vid, p->pid);
+        p->missing = 1;
         libusb_exit(p->ctx); p->ctx = NULL;
         close(sv[0]); close(sv[1]); errno = ENODEV; return -1;
     }
+
+    p->missing = 0;
 
     libusb_device *dev = libusb_get_device(p->handle);
     if (find_bulk_endpoints(dev, &p->iface, &p->ep_in, &p->ep_out, &p->ep_in_max_pkt) < 0) {
@@ -593,14 +624,17 @@ static void usb_close_op(struct transport *t)
 
     p->stop_flag = 1;
 
-    if (p->sv_worker >= 0) {
-        shutdown(p->sv_worker, SHUT_RDWR);
-        close(p->sv_worker);
-        p->sv_worker = -1;
-    }
+    /* shutdown wakes the threads; the descriptor stays valid until both are
+     * gone, otherwise another thread could be given the same number. */
+    if (p->sv_worker >= 0) shutdown(p->sv_worker, SHUT_RDWR);
 
     if (p->rx_running) { pthread_join(p->rx_tid, NULL); p->rx_running = 0; }
     if (p->tx_running) { pthread_join(p->tx_tid, NULL); p->tx_running = 0; }
+
+    if (p->sv_worker >= 0) {
+        close(p->sv_worker);
+        p->sv_worker = -1;
+    }
 
     if (p->sv_app >= 0) {
         close(p->sv_app);
@@ -637,6 +671,7 @@ static const struct transport_ops usb_ops = {
     .open  = usb_open_op,
     .close = usb_close_op,
     .free  = usb_free_op,
+    .local = true,
 };
 
 /* ── Constructors ───────────────────────────────────────────────────── */

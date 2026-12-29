@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-/* eq3_image.c — Reader für eq-3 .eq3 Files
- *
- * Spec: docs/copro_update_protocol_re_2026-05-08.md
+/* eq3_image.c — Reader für eq-3 .eq3 Files, siehe eq3_image.h
  *
  * Lizenz: GPL-2.0-or-later
  */

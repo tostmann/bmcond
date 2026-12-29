@@ -21,6 +21,7 @@
 #ifndef BUSMATIC_TRANSPORT_H
 #define BUSMATIC_TRANSPORT_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -37,6 +38,18 @@ struct transport_ops {
     /* Vollständige Destruktion: priv-state + struct selbst freigeben.
      * Vorher ggf. close aufrufen wenn nötig. */
     void (*free)(struct transport *t);
+
+    /* Attached to this computer: trying to open it disturbs nobody. */
+    bool local;
+};
+
+/* Link changes of a transport that re-establishes its connection by itself.
+ * t->fd stays open meanwhile, so the reader sees no EOF and would not notice. */
+enum transport_link {
+    TRANSPORT_LINK_LOST,        /* peer silent, reconnecting */
+    TRANSPORT_LINK_RESUMED,     /* same session as before, module left alone */
+    TRANSPORT_LINK_RESTARTED,   /* peer had been restarted: new session, and the
+                                 * module has been reset as in open() */
 };
 
 struct transport {
@@ -45,6 +58,12 @@ struct transport {
     void  *priv;      /* backend-spezifisch */
     char   target[128];   /* "/dev/ttyAMA0", "127.0.0.1:5000" — fürs Logging */
     char   label[16];     /* "uart", "tcp", "udp" */
+
+    /* Optional, set by the owner before open().  Called from the transport's
+     * own thread, and always before the first byte of a new session reaches
+     * t->fd.  NULL = nobody is interested (command line tools). */
+    void (*on_link)(void *arg, enum transport_link ev);
+    void  *on_link_arg;
 };
 
 /* Konstruktoren — in den jeweiligen transport_*.c definiert.

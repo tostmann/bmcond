@@ -2,7 +2,8 @@
 
 `bmcond` (busmatic-concentrator) is a small userspace daemon that
 bridges a HomeMatic / HomeMatic-IP radio module to `multimacd` over a
-plain PTY.  It replaces the piVCCU kernel-driver chain
+plain PTY — or, for HomeMatic IP alone, directly to `HMIPServer`.  It
+replaces the piVCCU kernel-driver chain
 (`hb_rf_usb_2.ko`, `hb_rf_eth.ko`, `generic_raw_uart.ko`) with a
 process running entirely in userspace.
 
@@ -18,8 +19,10 @@ process running entirely in userspace.
 ```
 
 Pure C, single binary, links against glibc, libusb-1.0 and libcjson.
-No kernel-module dependency.  No frame parsing — `bmcond` is byte-
-transparent between the transport and the PTY.  The Mac-Layer
+No kernel-module dependency.  `bmcond` passes the bytes between the
+transport and the PTY on unchanged.  It speaks the module's protocol
+only to identify the module, to update its firmware and, with
+`--start-app`, to keep its application running.  The Mac-Layer
 (LLMAC, DUTY-cycle, CSMA-CA, AES, retransmit) is owned by
 `multimacd`.
 
@@ -89,24 +92,143 @@ busmatic-concentrator -N culfw32.local:2327 --raw-uart=/dev/raw-uart
 
 `-h` shows the full option list.  `--raw-uart=PATH` is mandatory:
 it tells `bmcond` where to symlink the PTY slave so `multimacd`
-can open it as its `Coprocessor Device Path`.
+can open it as its `Coprocessor Device Path`.  The path appears once
+the module is connected (with `--start-app`: once its application is
+running), so a start script can wait for it.
 
 `-C` is optional; if set, `bmcond` writes
 `/etc/config/rfd.conf` (so `rfd` finds the modulator) and
 `/var/run/bmcd-config.json` (a status snapshot for the JSON API).
-Both are non-destructive — existing files are backed up to
-`*.bmcd-pre` first.
+In an existing `rfd.conf` it replaces everything from the first
+`[Interface N]` section on.  The file as it was before the first time is
+kept as `rfd.conf.bmcd-pre`.
+
+If the connection to the module is lost, `bmcond` opens it again by
+itself, and `multimacd` can keep running.  After an HmIP-RFUSB has been
+unplugged, however, restart `multimacd`: if the stick is in its
+bootloader when it comes back, `multimacd` does not start its
+application.
+
+## HMIPServer without multimacd
+
+For an installation with HomeMatic IP devices only, `HMIPServer` can
+open the PTY itself.  `multimacd` and its kernel module `eq3_char_loop`
+are not needed then, and neither process needs root or a capability if
+the module is attached through the network.  Classic HomeMatic
+(BidCoS) devices still need `multimacd` and `rfd`.
+
+```sh
+busmatic-concentrator -E 192.168.1.50 --raw-uart=/run/raw-uart --start-app
+```
+
+`HMIPServer` cannot get an HM-MOD-RPI-PCB out of its bootloader;
+`multimacd` normally does that.  `--start-app` makes `bmcond` do it.
+In `HMIPServer`'s configuration set `Adapter.1.Port=/run/raw-uart`,
+and start Java with `-Dgnu.io.rxtx.SerialPorts=/run/raw-uart`.
+
+The module needs a firmware that knows HomeMatic IP, `DualCoPro_App`.
+An HM-MOD-RPI-PCB may still have its original one, `Co_CPU_App`, which
+knows BidCoS only and never answers `HMIPServer`.  With `--start-app`,
+`bmcond` says so in its log and in `GET /api/ready`, and the path does
+not appear until the module has been updated.  `bmcond` can do that
+itself where it is able to reset the module: on an HB-RF-ETH box or an
+HB-RF-USB stick (tested on an HB-RF-ETH box).  The image has to be in
+`/firmware/HM-MOD-UART/`:
+
+```sh
+curl http://127.0.0.1:9126/api/firmware/flash \
+     -d '{"image_path": "/firmware/HM-MOD-UART/dualcopro_si1002_update_blhm.eq3"}'
+```
+
+On a plain UART (`-t`) or a TCP connection (`-N`) `bmcond` cannot reset
+the module and refuses the update while `Co_CPU_App` is running.  Update
+the module by other means there.
+
+If `HMIPServer` reports `LOCAL_ADAPTER_NO_SUCH_PORT` although the path
+exists, look at these first:
+
+- `/tmp` is mounted `noexec`, which is the default for a tmpfs in
+  Docker.  `HMIPServer` unpacks its serial library there and cannot load
+  it.  Keep the library elsewhere and pass
+  `-DlibNRJavaSerial.userlib=/path/to/libNRJavaSerial.so`.
+- `/var/lock` does not exist.  The log then also says `could not find
+  lock directory`.
+- `/var/lock` still contains the lock file of an earlier `HMIPServer`,
+  `LCK..raw-uart`, and there is a process again with the number in it.
+  That happens if the directory outlives the container.  Delete the file
+  before the start.
+
+### When the connection to the module fails
+
+The PTY stays open, and `HMIPServer` goes on reporting its interface as
+connected.  Watch `GET /api/ready` instead (see below).  Commands sent
+during the outage are dropped, not delivered late.  After the reconnect
+`bmcond` looks at the module:
+
+- If the module has been restarted (power loss, restart of the
+  HB-RF-ETH box), `bmcond` starts its application and passes the
+  module's start message on.  `HMIPServer` then sets the module up
+  again without being restarted.
+- If only the network to an HB-RF-ETH box was down, the module has kept
+  running, and both are left alone.
+- After any other interruption, such as an unplugged USB stick or a
+  closed TCP connection, `bmcond` cannot tell what has happened to the
+  module.  `HMIPServer` then sets it up again as well.
+- If `HMIPServer` was just setting the module up, `bmcond` makes it
+  begin again.  It does not give up waiting for the lost answer by
+  itself.
+
+`HMIPServer` can also stop while it sets the module up although the
+connection is fine: if a single answer is lost, or if it sends another
+command of its own at the wrong moment.  HomeMatic IP then does not work
+until the module is started the next time.  At the end it tells the module
+which devices it knows, and a lost answer there can leave one of them out.
+With `--start-app`, `bmcond` notices both and makes `HMIPServer` begin
+again, at the latest about 13 seconds after the last of these commands.
+If that has not helped five times, the pauses get longer.  If the log of
+`bmcond` keeps saying `the client has not finished setting the module up`,
+restart `HMIPServer`.
+
+If `bmcond` itself is restarted, `HMIPServer` has to be restarted too,
+because its end of the PTY is gone.
+
+### What has been tested
+
+Pairing a HomeMatic IP device this way worked with an HM-MOD-RPI-PCB on
+an HB-RF-ETH box and with an HmIP-RFUSB (`bmcond` 2026.9.1, which had no
+`--start-app`; `-C` starts the module once).  Outages have been tested
+with the real `HMIPServer`, versions 1.3.3 and 1.5.3 (which needs Java
+21), against a simulated box and module, and with 1.5.3 also at an
+HM-MOD-RPI-PCB on an HB-RF-ETH box: 20 seconds without network did not
+disturb `HMIPServer`, and about 14 seconds after a restart of the box it
+had set the module up again (14 to 15 in six runs).
+
+An HmIP-RFUSB (firmware 4.4.18) has been tested with `multimacd`, and
+with a small test client in place of `HMIPServer`.  After a USB reset,
+and after its USB port had been switched off for 2 and for 8 seconds,
+with `--start-app` it could be used again within 1 to 4 seconds, also
+when it came back in its bootloader.
+
+Not tested yet: long-term operation, RPI-RF-MOD, `HMIPServer` with
+`--start-app` at an HmIP-RFUSB, and pairing with `--start-app`.
 
 ## JSON status API
 
-`bmcond` listens on `:9126` and serves a small read-only/read-write
-HTTP+JSON admin surface — useful for headlessCCU's WebUI sidebar,
-ops scripts, or curl-based smoke tests:
+`bmcond` serves a small HTTP+JSON admin surface on port 9126 — useful
+for a WebUI, ops scripts, container health checks or curl-based smoke
+tests.
+
+**There is no login.**  Whoever can reach the port can change the
+configuration and update the module's firmware.  `bmcond` therefore
+listens on `127.0.0.1` only.  To open it, set the address in the
+environment, e.g. `BMCOND_API_BIND=0.0.0.0`.  (Up to version 2026.9.1
+it listened on all addresses.)
 
 | Endpoint | What |
 | --- | --- |
-| `GET /api/health` | liveness probe |
-| `GET /api/status` | version, uptime, config-snapshot |
+| `GET /api/health` | liveness probe: the process is running, nothing more |
+| `GET /api/ready` | 200 if the connection to the module is up (with `--start-app`: and its application is running), 503 if not |
+| `GET /api/status` | version, uptime, config-snapshot, `link` (same as `/api/ready`) |
 | `GET /api/effective` | merged runtime view (sources + slots + claim/verified caps) |
 | `GET /api/discover` | USB enumerate + mDNS scan for advertised radios |
 | `GET /api/sources` | `bmcond.sources.json` content |
@@ -116,6 +238,32 @@ ops scripts, or curl-based smoke tests:
 | `GET /api/firmware/inventory` | scan `/firmware/<HW>/*.eq3` |
 | `POST /api/firmware/flash` | flash an `.eq3` to the radio (sync) |
 | `GET /api/log/tail` | recent log lines |
+
+`GET /api/ready` answers in both cases with the state of the connection:
+
+```json
+{"state":"down","for_s":7.2,"reason":"the box does not answer","client":true,
+ "module":"DualCoPro_App","module_starts":1,"losses":1,"last_rx_s":12.3,
+ "unanswered_s":null,"rx_bytes":232,"tx_bytes":101,"rx_discarded":0,"tx_discarded":8}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `state` | `up`, `down` (lost, reconnecting), `connecting` (not connected yet since the start) or `starting` (connected, but the module cannot be used yet) |
+| `for_s` | how long it has been in this state |
+| `reason` | why it is not `up` |
+| `client` | somebody has the PTY open |
+| `module` | the last identification of the module, `module_starts` how often `bmcond` has started its application |
+| `losses` | how often the connection was lost |
+| `last_rx_s` | time since the module last sent something |
+| `unanswered_s` | time since the oldest command after which nothing came back.  A module that works answers every command; a value that keeps growing means it no longer reacts |
+| `rx_bytes`, `tx_bytes` | from and to the module; `rx_discarded` while no client was there, `tx_discarded` while the module could not be reached |
+
+A lost HB-RF-ETH box is noticed after 5 seconds, a TCP peer that
+vanishes without closing the connection after about 25 seconds, a closed
+TCP connection or an unplugged USB stick at once.  `bmcond` looks for a
+missing stick every 2 seconds, and it calls a TCP server again after
+1, 2, 4 … 30 seconds.
 
 See `docs/sources_schema.md` for the persisted-source format.
 
@@ -131,19 +279,17 @@ Standalone CLIs in `bin/` after `make tools`:
 
 ## Where this is used
 
-- [tostmann/headlessCCU](https://github.com/tostmann/headlessCCU) —
-  bundles `bmcond` together with `multimacd`, `rfd`, `HMIPServer.jar`
-  and a small JSON-RPC stub into a single Home-Assistant Add-On
-  (or plain Docker container).
-- Standalone, paired with debmatic on a Raspberry Pi: drop the piVCCU
-  DKMS modules, point `multimacd.conf`'s `Coprocessor Device Path`
-  at `bmcond`'s PTY symlink, done.
+Paired with debmatic on a Raspberry Pi: drop the piVCCU DKMS modules,
+point `multimacd.conf`'s `Coprocessor Device Path` at `bmcond`'s PTY
+symlink, done.
 
 ## Layout
 
 ```
 concentrator.c        main(); arg-parsing; PTY+transport wiring
-api.[ch]              JSON status API on :9126
+hmip_setup.[ch]       Does HMIPServer get through with setting the module up?
+linkstate.[ch]        State of the connection to the module (/api/ready)
+api.[ch]              JSON status API on port 9126
 sources.[ch]          bmcond.sources.json persistence (cJSON)
 confgen.[ch]          -C: writes rfd.conf + /var/run/bmcd-config.json
 backend.[ch]          Backend abstraction

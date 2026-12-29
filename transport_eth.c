@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,19 @@
 #define ETH_BUF_SIZE  2048
 #define HB_RF_ETH_PROTOCOL_VERSION 2
 
+/* Session numbers ("endpoint identifier"), as handled by the HB-RF-ETH
+ * firmware (rawuartudplistener.cpp): the box starts with 1 after power-on,
+ * a connect with 0 opens a new session (number + 2), a connect with the
+ * current number resumes it, and a connect with any other number is dropped
+ * without an answer.  A session number we were given is therefore never 1. */
+#define ETH_EID_NEW         0
+#define ETH_EID_POWER_ON    1
+
+#define ETH_HANDSHAKE_MS    500
+#define ETH_SILENCE_MS      5000
+
 struct eth_state {
+    struct transport *t;          /* owner, for the link callback */
     char           host[128];
     int            port;
     int            udp_fd;
@@ -35,7 +48,7 @@ struct eth_state {
     int            helper_fd;     /* socketpair[1], used by thread */
     pthread_t      thread;
     int            thread_started;
-    volatile int   stop_flag;
+    atomic_int     stop_flag;
     pthread_mutex_t udp_lock;     /* serializes write to udp_fd from
                                    * helper-thread + main (reset_pulse) */
     uint8_t        ourEID;
@@ -47,6 +60,11 @@ struct eth_state {
 /* Forward decl — definition further below; needed because eth_thread_fn
  * (defined before the reconnect helper) drives the reconnect loop. */
 static int eth_reconnect(struct eth_state *st);
+
+static void eth_report(struct eth_state *st, enum transport_link ev)
+{
+    if (st->t && st->t->on_link) st->t->on_link(st->t->on_link_arg, ev);
+}
 
 /* Monotonic clock helper — for rx-watchdog + host-side keep-alive timing.
  * CLOCK_MONOTONIC ignores wall-clock changes (NTP step etc.) which is
@@ -119,11 +137,12 @@ static int eth_recv_packet_blocking(struct eth_state *st,
  *   - We track last_rx_ms — any valid box→host packet (cmd=2 or cmd=7)
  *     resets it.
  *   - 5 s of rx-silence ⇒ declare connection dead ⇒ eth_reconnect()
- *     with 500 ms→5 s exponential backoff.  Reconnect re-handshakes
- *     and re-issues cmd=5 (UART tunnel) but NOT cmd=4 (would reset
+ *     with 500 ms→5 s exponential backoff.  Resuming the session
+ *     re-issues cmd=5 (UART tunnel) but NOT cmd=4 (would reset
  *     the radio module and trash runtime state).
- *   - Caller bytes that arrive during a reconnect window are buffered
- *     by the socketpair until its buffer fills, then caller backpressures.
+ *   - Caller bytes that arrive during a reconnect window are dropped, as
+ *     hb_rf_eth.c does ("Error sending packet, not connected").  Queueing
+ *     them would switch a light on minutes after somebody asked for it.
  *     Upper-layer protocols (AskSin/HmIP) handle losses via their own
  *     ACK/retry mechanisms. */
 static void *eth_thread_fn(void *arg)
@@ -134,23 +153,30 @@ static void *eth_thread_fn(void *arg)
     uint8_t tx_seq = 0;
     uint64_t last_rx_ms = monotonic_ms();
     uint64_t last_keepalive_tx_ms = 0;
+    bool module_heard = false;          /* in this session */
     while (!st->stop_flag) {
         uint64_t now = monotonic_ms();
 
         if (now - last_keepalive_tx_ms >= 1000) {
             pthread_mutex_lock(&st->udp_lock);
             eth_send_packet(st, 2, 0, NULL, 0);
+            /* The box does not confirm cmd=5.  If that got lost, everything
+             * looks fine, but nothing from the module arrives.  The box only
+             * sets a flag, so it may get cmd=5 any number of times. */
+            if (!module_heard) eth_send_packet(st, 5, 0, NULL, 0);
             pthread_mutex_unlock(&st->udp_lock);
             last_keepalive_tx_ms = now;
         }
 
-        if (now - last_rx_ms > 5000) {
+        if (now - last_rx_ms > ETH_SILENCE_MS) {
             fprintf(stderr,
                 "transport_eth: no UDP rx for %llu ms → reconnecting\n",
                 (unsigned long long)(now - last_rx_ms));
+            eth_report(st, TRANSPORT_LINK_LOST);
             if (eth_reconnect(st) < 0) break;   /* stop_flag set during retry */
             last_rx_ms = monotonic_ms();
             last_keepalive_tx_ms = last_rx_ms;
+            module_heard = false;
             continue;
         }
 
@@ -175,6 +201,7 @@ static void *eth_thread_fn(void *arg)
                     uint8_t cmd = pkt[0];
                     if (cmd == 7 && n > 4) {
                         /* UART-bytes from box → forward to caller */
+                        module_heard = true;
                         ssize_t off = 0;
                         size_t inner = (size_t)n - 4;  /* skip cmd, seq, crc */
                         while ((size_t)off < inner) {
@@ -214,42 +241,46 @@ static int eth_reset_pulse(struct eth_state *st)
     return rc;
 }
 
-/* Connect-handshake gegen die Box.  Returns 0 ok, -1 error. */
-static int eth_handshake(struct eth_state *st)
+/* Connect handshake with the box, asking for session `eid`: ETH_EID_NEW for a
+ * new one, or a number to resume.  On success st->boxEID holds the session the
+ * box confirmed.  Returns 0 ok, -1 no (usable) answer. */
+static int eth_handshake(struct eth_state *st, uint8_t eid)
 {
-    /* Send: 6 bytes [0][seq=0][PROTOVER=2][endpointIdentifier] + 2 CRC.
-     * piVCCU's connect-buffer war 6 bytes mit den letzten 2 als CRC-slot.
-     *
-     * endpointIdentifier = st->boxEID: at initial open st->boxEID is 0
-     * (calloc), so the box sees a fresh-session connect.  On reconnect
-     * it holds the EID the box assigned in the previous session — this
-     * mirrors piVCCU's try_connect(currentEndpointIdentifier) session-
-     * resume pattern. */
-    uint8_t hello[4] = { HB_RF_ETH_PROTOCOL_VERSION, st->boxEID, 0, 0 };
+    uint8_t hello[2] = { HB_RF_ETH_PROTOCOL_VERSION, eid };
     pthread_mutex_lock(&st->udp_lock);
-    int sent = eth_send_packet(st, 0, 0, hello, 2);  /* only protover+EID; box echoes them */
+    int sent = eth_send_packet(st, 0, 0, hello, sizeof(hello));  /* box echoes them */
     pthread_mutex_unlock(&st->udp_lock);
     if (sent != 0) return -1;
 
-    uint8_t reply[64];
     /* 500 ms — piVCCU uses 50 ms inside a kernel-driver (LAN-only target);
      * we cover WLAN where Phase-0 measured p99.9=267 ms ICMP-RTT, so an
      * occasional stall can exceed 200 ms without indicating real failure. */
-    int n = eth_recv_packet_blocking(st, reply, sizeof(reply), 500);
-    if (n < 7) {
-        fprintf(stderr, "transport_eth: handshake — no reply or too short (n=%d)\n", n);
-        return -1;
+    uint64_t deadline = monotonic_ms() + ETH_HANDSHAKE_MS;
+    for (;;) {
+        uint64_t now = monotonic_ms();
+        uint8_t reply[ETH_BUF_SIZE];
+        int n = now < deadline
+              ? eth_recv_packet_blocking(st, reply, sizeof(reply), (int)(deadline - now))
+              : -1;
+        if (n < 0 && monotonic_ms() >= deadline) return -1;
+        if (n < 0) {
+            /* CRC error, or ECONNREFUSED because nobody listens there (yet) */
+            usleep(20 * 1000);
+            continue;
+        }
+        /* Keep-alives and UART data of a session that is still running. */
+        if (reply[0] != 0) continue;
+        /* Reply layout: [0][?][PROTOVER=2][ourEID][boxEID][crc_hi][crc_lo] */
+        if (n < 7 || reply[2] != HB_RF_ETH_PROTOCOL_VERSION) {
+            fprintf(stderr, "transport_eth: handshake — unexpected reply (n=%d [2]=0x%02x)\n",
+                    n, reply[2]);
+            return -1;
+        }
+        st->boxEID = reply[4];
+        fprintf(stderr, "transport_eth: handshake OK protover=%u ourEID=%u boxEID=%u\n",
+                reply[2], reply[3], reply[4]);
+        return 0;
     }
-    /* Reply layout: [0][?][PROTOVER=2][ourEID][boxEID][crc_hi][crc_lo] */
-    if (reply[0] != 0 || reply[2] != HB_RF_ETH_PROTOCOL_VERSION) {
-        fprintf(stderr, "transport_eth: handshake — unexpected reply[0]=0x%02x [2]=0x%02x\n",
-                reply[0], reply[2]);
-        return -1;
-    }
-    st->boxEID = reply[4];
-    fprintf(stderr, "transport_eth: handshake OK protover=%u ourEID=%u boxEID=%u\n",
-            reply[2], reply[3], reply[4]);
-    return 0;
 }
 
 /* Open a fresh UDP socket connected to st->host:st->port, store into
@@ -277,32 +308,85 @@ static int eth_connect_socket(struct eth_state *st)
     return 0;
 }
 
+/* Throw away what the caller wrote while there was no connection. */
+static void eth_drop_caller_bytes(struct eth_state *st)
+{
+    uint8_t buf[1024];
+    size_t total = 0;
+    ssize_t n;
+    while ((n = recv(st->helper_fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0)
+        total += (size_t)n;
+    if (total)
+        fprintf(stderr, "transport_eth: dropped %zu bytes written during the outage\n", total);
+}
+
+/* Is the box back?  Returns 0 = our session was resumed, 1 = the box has been
+ * restarted and we opened a new session, -1 = no answer.
+ *
+ * Normally the box still knows our session.  After a restart it does not, and
+ * it drops the resume request silently — asking with the old number only (as
+ * hb_rf_eth.c does) would never succeed again.  So ask for the power-on number
+ * as well: only a box that was restarted and that nobody has connected to
+ * since accepts it.  ETH_EID_NEW would always work, but it would end a session
+ * that has been opened in the meantime.
+ *
+ * *restarted is set when the box has accepted the power-on number.  From then
+ * on it is asked for a new session only.  It counts on with each of these
+ * requests, so if just the answer is lost, it knows neither of the two numbers
+ * any more. */
+static int eth_try_reconnect(struct eth_state *st, uint8_t session, bool *restarted)
+{
+    if (eth_connect_socket(st) < 0) return -1;
+    if (!*restarted) {
+        if (eth_handshake(st, session) == 0) return 0;
+        if (eth_handshake(st, ETH_EID_POWER_ON) < 0) return -1;
+        if (st->boxEID == session) return 0;  /* late answer to the first request */
+        fprintf(stderr, "transport_eth: box has been restarted — opening a new session\n");
+        *restarted = true;
+    }
+    return eth_handshake(st, ETH_EID_NEW) == 0 ? 1 : -1;
+}
+
 /* Rx-watchdog tripped — close the old UDP socket and try to re-establish
  * the session.  Loops with 500 ms → 5 s exponential backoff until either
  * success or stop_flag goes high.  On success re-issues cmd=5 to re-arm
  * the UART tunnel (box almost certainly tore down its session-state
- * during the silence).  Deliberately does NOT issue cmd=4 reset — that
- * would re-enter the bootloader and destroy the radio module's runtime
- * state, which is the opposite of what a transparent reconnect should do.
- * The handshake reuses st->boxEID (session-resume hint), matching
- * piVCCU's try_connect(currentEndpointIdentifier) pattern. */
+ * during the silence).
+ *
+ * A resumed session deliberately does NOT issue cmd=4 reset — that would
+ * re-enter the bootloader and destroy the radio module's runtime state, which
+ * is the opposite of what a transparent reconnect should do.  After a restart
+ * of the box there is no such state left: the box resets the module at the end
+ * of its own start-up, and the module's boot message went out before we were
+ * connected.  Resetting it once more, as eth_open() does, makes the module
+ * announce itself again so that the host can set it up. */
 static int eth_reconnect(struct eth_state *st)
 {
+    uint8_t session = st->boxEID;
+    bool restarted = false;
     if (st->udp_fd >= 0) { close(st->udp_fd); st->udp_fd = -1; }
     int delay_ms = 500;
-    while (!st->stop_flag) {
-        fprintf(stderr,
-            "transport_eth: reconnect attempt → %s:%d (backoff %d ms)\n",
-            st->host, st->port, delay_ms);
-        if (eth_connect_socket(st) == 0 && eth_handshake(st) == 0) {
+    for (unsigned attempt = 1; !st->stop_flag; ++attempt) {
+        bool before = restarted;
+        if (eth_try_reconnect(st, session, &restarted) >= 0) {
             pthread_mutex_lock(&st->udp_lock);
             eth_send_packet(st, 5, 0, NULL, 0);
             pthread_mutex_unlock(&st->udp_lock);
+            if (restarted && !st->skip_reset) eth_reset_pulse(st);
             fprintf(stderr,
-                "transport_eth: reconnect OK (boxEID=%u)\n", st->boxEID);
+                "transport_eth: reconnect OK (boxEID=%u, %s)\n", st->boxEID,
+                restarted ? "box was restarted" : "session resumed");
+            eth_drop_caller_bytes(st);
+            eth_report(st, restarted ? TRANSPORT_LINK_RESTARTED
+                                     : TRANSPORT_LINK_RESUMED);
             return 0;
         }
         if (st->udp_fd >= 0) { close(st->udp_fd); st->udp_fd = -1; }
+        /* 1st, 2nd, 4th, 8th … attempt: an outage may last for days */
+        if ((attempt & (attempt - 1)) == 0)
+            fprintf(stderr, "transport_eth: no answer from %s:%d (attempt %u)\n",
+                    st->host, st->port, attempt);
+        if (restarted && !before) delay_ms = 500;       /* it is there again */
         for (int slept = 0; slept < delay_ms && !st->stop_flag; slept += 100)
             usleep(100 * 1000);
         if (delay_ms < 5000) delay_ms *= 2;
@@ -333,11 +417,12 @@ static int eth_open(struct transport *t)
         return -1;
     }
 
-    if (eth_handshake(st) < 0) {
+    if (eth_handshake(st, ETH_EID_NEW) < 0) {
+        fprintf(stderr, "transport_eth: no answer from %s:%d\n", st->host, st->port);
         close(st->udp_fd); st->udp_fd = -1;
         close(sp[0]); close(sp[1]);
         st->caller_fd = -1; st->helper_fd = -1;
-        errno = ECONNREFUSED;
+        errno = ETIMEDOUT;
         return -1;
     }
 
@@ -347,7 +432,7 @@ static int eth_open(struct transport *t)
 
     /* Reset-pulse so the module comes up in BL — analog zu transport_usb.
      * Skip wenn Caller (z.B. transport_rfnethm) den Reset extern macht.
-     * Only at initial open; reconnect never resets (would brick runtime). */
+     * Only for a new session; resuming one never resets (would brick runtime). */
     if (!st->skip_reset) {
         eth_reset_pulse(st);
     } else {
@@ -373,8 +458,9 @@ static void eth_close(struct transport *t)
     struct eth_state *st = t->priv;
     if (st->thread_started) {
         st->stop_flag = 1;
-        /* Closing helper_fd will wake the poll() in helper thread. */
-        if (st->helper_fd >= 0) { close(st->helper_fd); st->helper_fd = -1; }
+        /* Wakes the poll() in the helper thread.  shutdown, not close: the
+         * thread still uses the descriptor until it has been joined. */
+        if (st->helper_fd >= 0) shutdown(st->helper_fd, SHUT_RDWR);
         pthread_join(st->thread, NULL);
         st->thread_started = 0;
     }
@@ -432,6 +518,7 @@ static struct transport *transport_eth_new_internal(const char *host_port,
     t->ops = &eth_ops;
     t->fd = -1;
     t->priv = st;
+    st->t = t;
     snprintf(t->label, sizeof(t->label), "eth");
     snprintf(t->target, sizeof(t->target), "%s", host_port);
 

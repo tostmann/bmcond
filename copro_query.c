@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 /* copro_query.c — Read-only DualCoPro Co-CPU-Inventarisierung
  *
- * Stage 2 Iter 1 von Co-CPU-FW-Update-Pfad.  Spec:
- *   docs/copro_update_protocol_re_2026-05-08.md
+ * Stage 2 Iter 1 von Co-CPU-FW-Update-Pfad, siehe copro_query.h.
  *
  * Lizenz: GPL-2.0-or-later
  */
@@ -53,10 +52,15 @@ typedef struct {
  * den Counter pro Subsystem getrennt (CommunicationData.getSequenceCounter
  * liefert die Subsystem-spezifische Instanz).  Ohne diesen Trick matchen
  * Replies aus früheren Anfragen (cmd=0x05 ist gemeinsamer resp_cmd für
- * alle Common-cmds 0x01..0x04) als unsere — Bug 2026-05-08 gefangen. */
-static uint8_t g_seq_common = 0;
+ * alle Common-cmds 0x01..0x04) als unsere — Bug 2026-05-08 gefangen.
+ *
+ * Not from 0, because multimacd and radio_dualcopro_start_app() begin there.
+ * If our last command has the counter of multimacd's first one, the module takes
+ * that for a repetition (see radio_dualcopro.h).  After -C multimacd got the
+ * SGTIN when it asked who is there, and ended: "No Coprocessor detected". */
+static uint8_t g_seq_common = 0x80;
 static uint8_t g_seq_os     = 0;
-static uint8_t g_seq_app    = 0;
+static uint8_t g_seq_app    = 0x80;
 
 /* Reply-Layout (laut RE):
  *   payload[0] = response-cmd (z.B. 0x05 in Common, 0x04 in TRX/BL)
@@ -123,14 +127,14 @@ static int cq_wait_match(int fd, hmu_decoder_t *dec, cq_match_t *m,
                          int timeout_ms)
 {
     struct timeval deadline, now, tv;
-    gettimeofday(&deadline, NULL);
+    mono_timeval(&deadline);
     deadline.tv_sec  +=  timeout_ms / 1000;
     deadline.tv_usec += (timeout_ms % 1000) * 1000;
     if (deadline.tv_usec >= 1000000) { deadline.tv_sec++; deadline.tv_usec -= 1000000; }
 
     uint8_t buf[256];
     while (!m->got) {
-        gettimeofday(&now, NULL);
+        mono_timeval(&now);
         long remaining_us = (deadline.tv_sec - now.tv_sec) * 1000000L
                           + (deadline.tv_usec - now.tv_usec);
         if (remaining_us <= 0) return -1;
@@ -246,13 +250,16 @@ int copro_query_identify(int fd, char *tag_out, size_t tag_cap, int timeout_ms)
      * Tag ist ASCII, NICHT NUL-terminiert.  Funktioniert für DualCoPro-
      * Familie (HMIP_TRX_Bl/App, DualCoPro_App), aber NICHT für Co_CPU-
      * Familie (HM-MOD-RPI-PCB-BL/Legacy-FW). */
-    int rc = cq_probe(fd, HMU_DST_COMMON, 0x01, 0x05,
-                      buf, sizeof(buf), &data_len, timeout_ms / 2, "IDENTIFY");
-    if (rc == 0 && data_len > 0) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        int rc = cq_probe(fd, HMU_DST_COMMON, 0x01, 0x05,
+                          buf, sizeof(buf), &data_len, timeout_ms / 2, "IDENTIFY");
+        if (rc != 0 || data_len == 0) break;
         if (data_len >= tag_cap) data_len = tag_cap - 1;
         memcpy(tag_out, buf, data_len);
         tag_out[data_len] = 0;
-        return 0;
+        /* No name: the answer to a question that somebody has asked with our
+         * counter before us (see radio_dualcopro.h).  The next counter is new. */
+        if (attempt > 0 || copro_classify_tag(tag_out) != COPRO_MODE_UNKNOWN) return 0;
     }
 
     /* Fallback OS-Layer: dst=0x00 cmd=0x00 OS_GET_APP — antwortet bei
@@ -272,7 +279,7 @@ int copro_query_identify(int fd, char *tag_out, size_t tag_cap, int timeout_ms)
         uint8_t cnt = g_seq_os++;
         cq_send_dataless(fd, HMU_DST_OS, cnt, 0x00);
         struct timeval deadline, now, tv;
-        gettimeofday(&deadline, NULL);
+        mono_timeval(&deadline);
         int per = (timeout_ms / 2) / 3 + 1;
         deadline.tv_sec += per / 1000;
         deadline.tv_usec += (per % 1000) * 1000;
@@ -280,7 +287,7 @@ int copro_query_identify(int fd, char *tag_out, size_t tag_cap, int timeout_ms)
         uint8_t scan[512]; size_t scan_len = 0;
         int found = 0;
         while (!found) {
-            gettimeofday(&now, NULL);
+            mono_timeval(&now);
             long us = (deadline.tv_sec - now.tv_sec)*1000000L + (deadline.tv_usec - now.tv_usec);
             if (us <= 0) break;
             tv.tv_sec = us / 1000000; tv.tv_usec = us % 1000000;
@@ -333,11 +340,10 @@ int copro_query_sgtin(int fd, uint8_t sgtin_out[12], int timeout_ms)
     /* Content discriminator against a stale COMMON_IDENTIFY reply: the
      * want_data_len==12 gate alone does NOT separate a real SGTIN from the
      * app-mode identify tag "HMIP_TRX_App", which is exactly 12 ASCII bytes
-     * (the default HmIP-RFUSB target — boot helper's local cnt and our static
-     * g_seq_common both start at 0, so a late boot IDENTIFY reply can match
-     * cnt too).  A real SGTIN is GS1 SGTIN-96 binary and always carries non-
-     * printable bytes; an all-printable-ASCII 12-byte payload is a tag, not
-     * an SGTIN — reject it. */
+     * (the default HmIP-RFUSB target; whoever talked to the module before us
+     * may have asked for it with our counter).  A real SGTIN is GS1 SGTIN-96
+     * binary and always carries non-printable bytes; an all-printable-ASCII
+     * 12-byte payload is a tag, not an SGTIN — reject it. */
     int all_printable = 1;
     for (int i = 0; i < 12; ++i) {
         if (buf[i] < 0x20 || buf[i] > 0x7e) { all_printable = 0; break; }
@@ -365,9 +371,10 @@ int copro_query_app_version(int fd, uint8_t version_out[3], int timeout_ms)
      * 9 bytes (3 versionen × 3 bytes — Application, Bootloader, HMOS).
      * Wir nehmen die ersten 3.  RE-Quelle: TRXAdapter.parsResponseData
      * case 2. */
-    int rc = cq_probe(fd, HMU_DST_APP, 0x02, 0x04,
-                      buf, sizeof(buf), &data_len, timeout_ms, "APP_VERSION");
-    if (rc < 0) return -1;
+    for (int attempt = 0; attempt < 2 && data_len < 3; ++attempt)
+        /* Again if it is too short, see copro_query_identify(). */
+        if (cq_probe(fd, HMU_DST_APP, 0x02, 0x04,
+                     buf, sizeof(buf), &data_len, timeout_ms, "APP_VERSION") < 0) return -1;
 
     if (data_len < 3) {
         fprintf(stderr, "COPRO_QUERY[APP_VERSION]: erwartete >=3 bytes, bekam %zu\n",
@@ -541,14 +548,14 @@ static int cq_wait_identify(int fd, cq_identify_state_t *st, int timeout_ms)
     st->tag[0] = 0; st->got = 0;
 
     struct timeval deadline, now, tv;
-    gettimeofday(&deadline, NULL);
+    mono_timeval(&deadline);
     deadline.tv_sec  +=  timeout_ms / 1000;
     deadline.tv_usec += (timeout_ms % 1000) * 1000;
     if (deadline.tv_usec >= 1000000) { deadline.tv_sec++; deadline.tv_usec -= 1000000; }
 
     uint8_t buf[256];
     while (!st->got) {
-        gettimeofday(&now, NULL);
+        mono_timeval(&now);
         long remaining_us = (deadline.tv_sec - now.tv_sec) * 1000000L
                           + (deadline.tv_usec - now.tv_usec);
         if (remaining_us <= 0) return -1;
@@ -627,11 +634,11 @@ static int cq_switch_mode(int fd, uint8_t cmd, copro_mode_t target,
     int ack_rc = -1;
     {
         struct timeval deadline, now, tv;
-        gettimeofday(&deadline, NULL);
+        mono_timeval(&deadline);
         deadline.tv_sec += ack_timeout / 1000;
         uint8_t buf[256];
         while (!m.got && !st.got) {
-            gettimeofday(&now, NULL);
+            mono_timeval(&now);
             long us = (deadline.tv_sec - now.tv_sec) * 1000000L
                     + (deadline.tv_usec - now.tv_usec);
             if (us <= 0) break;
@@ -835,9 +842,8 @@ copro_flash_result_t copro_flash_image(int fd,
         }
     } else {
         /* Wakeup-Probe wie eq3configcmd live-strace zeigt: COMMON_IDENTIFY
-         * (nur das eine, KEIN OS_GET_APP — vergleich /tmp/strace-eq3.log).
-         * Bringt Modul-BL in den "ready"-state.  cnt=0 (g_seq_common
-         * ist hier noch frisch). */
+         * (nur das eine, KEIN OS_GET_APP).
+         * Bringt Modul-BL in den "ready"-state. */
         cq_drain(fd, 200);
         uint8_t cnt_c = g_seq_common++;
         cq_send_dataless(fd, HMU_DST_COMMON, cnt_c, 0x01);

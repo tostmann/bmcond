@@ -44,7 +44,7 @@ $(BUILD)/%.o: %.c
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 # ── busmatic-concentrator daemon (lean) ───────────────────────────────
-$(BIN)/busmatic-concentrator: $(BUILD)/frame.o $(BUILD)/hardware.o $(BUILD)/transport_uart.o $(BUILD)/transport_tcp.o $(BUILD)/transport_usb.o $(BUILD)/transport_eth.o $(BUILD)/transport_rfnethm.o $(BUILD)/radio.o $(BUILD)/radio_dualcopro.o $(BUILD)/copro_query.o $(BUILD)/eq3_image.o $(BUILD)/backend.o $(BUILD)/confgen.o $(BUILD)/sources.o $(BUILD)/api.o $(BUILD)/concentrator.o
+$(BIN)/busmatic-concentrator: $(BUILD)/frame.o $(BUILD)/hardware.o $(BUILD)/transport_uart.o $(BUILD)/transport_tcp.o $(BUILD)/transport_usb.o $(BUILD)/transport_eth.o $(BUILD)/transport_rfnethm.o $(BUILD)/radio.o $(BUILD)/radio_dualcopro.o $(BUILD)/copro_query.o $(BUILD)/eq3_image.o $(BUILD)/backend.o $(BUILD)/confgen.o $(BUILD)/sources.o $(BUILD)/api.o $(BUILD)/linkstate.o $(BUILD)/hmip_setup.o $(BUILD)/concentrator.o
 	@mkdir -p $(BIN)
 	$(CC) $(LDFLAGS) -o $@ $^ -lutil -lpthread -lusb-1.0 -lcjson
 
@@ -91,7 +91,7 @@ clean:
 $(BUILD)/frame.o:                frame.c frame.h
 $(BUILD)/hardware.o:             hardware.c hardware.h
 $(BUILD)/radio.o:                radio.c radio.h
-$(BUILD)/radio_dualcopro.o:      radio_dualcopro.c radio.h backend.h frame.h hardware.h io_write.h transport.h
+$(BUILD)/radio_dualcopro.o:      radio_dualcopro.c radio_dualcopro.h radio.h backend.h frame.h hardware.h io_write.h transport.h
 $(BUILD)/copro_query.o:          copro_query.c copro_query.h frame.h eq3_image.h io_write.h
 $(BUILD)/eq3_image.o:            eq3_image.c eq3_image.h
 $(BUILD)/backend.o:              backend.c backend.h radio.h transport.h frame.h
@@ -101,6 +101,8 @@ $(BUILD)/transport_tcp.o:        transport_tcp.c  transport_tcp.h  transport.h
 $(BUILD)/transport_usb.o:        transport_usb.c  transport_usb.h  transport.h
 $(BUILD)/transport_eth.o:        transport_eth.c  transport_eth.h  transport.h
 $(BUILD)/transport_rfnethm.o:    transport_rfnethm.c  transport_rfnethm.h  transport_eth.h  transport.h
-$(BUILD)/api.o:                  api.c api.h radio_id.h sources.h transport_usb.h version.h
+$(BUILD)/linkstate.o:            linkstate.c linkstate.h
+$(BUILD)/hmip_setup.o:           hmip_setup.c hmip_setup.h frame.h
+$(BUILD)/api.o:                  api.c api.h linkstate.h radio_id.h sources.h transport_usb.h version.h
 $(BUILD)/sources.o:              sources.c sources.h
-$(BUILD)/concentrator.o:         concentrator.c api.h confgen.h copro_query.h eq3_image.h hardware.h io_write.h radio_dualcopro.h radio_id.h transport.h transport_uart.h transport_tcp.h transport_usb.h transport_eth.h version.h
+$(BUILD)/concentrator.o:         concentrator.c api.h confgen.h copro_query.h eq3_image.h frame.h hardware.h hmip_setup.h io_write.h linkstate.h radio_dualcopro.h radio_id.h transport.h transport_uart.h transport_tcp.h transport_usb.h transport_eth.h version.h

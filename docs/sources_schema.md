@@ -5,7 +5,7 @@ exist** and **which source serves which radio function**.  It is the
 single source of truth that feeds confgen.c's `rfd.conf` /
 `InterfacesList.xml` / `hm_mode` generation, drives the runtime backend
 wiring, and is what the WebUI reads/writes through the JSON-API on
-`:9126`.
+port 9126 (`127.0.0.1` unless `BMCOND_API_BIND` says otherwise).
 
 This document is the contract between the API, the persistence layer,
 and the WebUI.  Schema changes require a `schema_version` bump.
@@ -14,7 +14,7 @@ and the WebUI.  Schema changes require a `schema_version` bump.
 
 | Deployment | Path | Override |
 |---|---|---|
-| HA Add-On / docker bundle (headlessCCU) | `/data/etc-config/bmcond.sources.json` | `BMCOND_SOURCES_JSON` env |
+| HA Add-On / docker bundle | `/data/etc-config/bmcond.sources.json` | `BMCOND_SOURCES_JSON` env |
 | Bare-metal host (`bmcond.service`)      | `/etc/bmcond/sources.json`             | `BMCOND_SOURCES_JSON` env |
 | Source tree (testing/CI)                | `/tmp/bmcond.sources.json`             | `BMCOND_SOURCES_JSON` env |
 
@@ -303,7 +303,7 @@ remote piVCCU instances).
 | `POST /api/reload` | runtime action | — | Tear down all backends, re-run confgen against current schema, bring backends back up.  Returns 202 + `{"status":"reloading"}`; clients should poll `GET /api/status` for completion. |
 | `GET /api/effective` | reads runtime | — | Current live state.  Per backend includes: `connected: bool`, `verified_capabilities: [...]` (from live COMMON_IDENTIFY + HmIP-probe), frame counters.  WebUI uses this for status dots and the claimed-vs-verified capability tooltip. |
 
-**Existing endpoints that don't change**: `GET /api/health`,
+**Endpoints outside this schema**: `GET /api/health`, `GET /api/ready`,
 `GET /api/status`, `GET /api/log/tail`, `POST /api/config` (legacy
 Shell-source path, still served for backward compat with debmatic add-on).
 

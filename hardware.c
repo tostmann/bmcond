@@ -154,8 +154,9 @@ int hw_identify(int fd, const char *path, hw_radio_info_t *out)
     /* Aktuell verifiziert: HmIP-RFUSB liefert sowohl BidCoS- als auch
      * HmIP-Frames über DualCoPro (dst=HMIP wird vom Modul abgesetzt).
      * Die HB-RF-USB-Adapter sind transparent — was sie liefern hängt vom
-     * draufgesteckten Modul ab; HM-MOD-RPI-PCB ist BidCoS-only, RPI-RF-MOD
-     * kann beides. Konservativ markieren wir nur die zweifellos-dual Sticks. */
+     * draufgesteckten Modul ab; RPI-RF-MOD kann beides, HM-MOD-RPI-PCB mit
+     * DualCoPro-Firmware auch, mit älterer Firmware nur BidCoS.  Konservativ
+     * markieren wir nur die zweifellos-dual Sticks. */
     out->dual_stack = (out->kind == HW_KIND_HMIP_RFUSB ||
                        out->kind == HW_KIND_RPI_RF_MOD);
 
