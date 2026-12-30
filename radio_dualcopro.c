@@ -40,7 +40,6 @@
 #include "io_write.h"
 #include "transport.h"
 
-#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -105,9 +104,9 @@ struct boot_state {
      * was one — re-encoded, i.e. byte for byte what the module sent. */
     uint8_t event[RADIO_START_EVENT_MAX];
     size_t  event_len;
-    uint8_t asked_dst, asked_cnt;        /* our last command */
-    int     refused_os;                  /* how often HMU_DST_OS has been refused */
-    const volatile sig_atomic_t *stop;   /* optional: give up when non-zero */
+    uint8_t asked_dst, asked_cnt;   /* our last command */
+    int     refused_os;         /* how often HMU_DST_OS has been refused */
+    const atomic_int *stop;     /* optional: give up when non-zero */
 };
 
 static int boot_stopped(const struct boot_state *bs)
@@ -289,14 +288,14 @@ _Static_assert(BOOT_MAX_PROBES + 3 /* 2× CHANGE_APP, COMMON_IDENTIFY */ <= RADI
 
 int radio_dualcopro_boot_to_app(int fd, char *app_tag_out, size_t app_tag_cap)
 {
-    return radio_dualcopro_start_app(fd, RADIO_START_SETTLE_MS,
+    return radio_dualcopro_start_app(fd, RADIO_START_SETTLE_MS, HMU_DST_COMMON,
                                      app_tag_out, app_tag_cap, NULL, NULL);
 }
 
-int radio_dualcopro_start_app(int fd, int settle_ms,
+int radio_dualcopro_start_app(int fd, int settle_ms, uint8_t ask_first,
                               char *app_tag_out, size_t app_tag_cap,
                               radio_start_event_t *ev,
-                              const volatile sig_atomic_t *stop)
+                              const atomic_int *stop)
 {
     struct boot_state bs = { .stop = stop };
     hmu_decoder_t dec;
@@ -312,7 +311,7 @@ int radio_dualcopro_start_app(int fd, int settle_ms,
     uint8_t cnt = 0;
     while (probe < BOOT_MAX_PROBES) {
         if (boot_stopped(&bs)) return -1;
-        bool common = probe % 2 == 0;
+        bool common = (probe % 2 == 0) == (ask_first != HMU_DST_OS);
         const char *probe_name = common ? "COMMON_IDENTIFY" : "GET_APP";
         int tx_rc = common ? boot_send_common_identify(fd, &bs, cnt)
                            : boot_send_get_app(fd, &bs, cnt);
@@ -410,6 +409,13 @@ int radio_dualcopro_is_bootloader_event(uint8_t dst, const uint8_t *p, size_t pl
             && memcmp(p + 1, bl[i].tag, tl) == 0) return 1;
     }
     return 0;
+}
+
+int radio_dualcopro_is_application_event(uint8_t dst, const uint8_t *p, size_t plen)
+{
+    return (dst == HMU_DST_OS || dst == HMU_DST_COMMON)
+        && plen > 5 && plen < 32 && p[0] == 0x00
+        && memcmp(p + plen - 4, "_App", 4) == 0;
 }
 
 /* ───── radio_ops_t-Implementierung (vtable hooks) ──────────────────── */

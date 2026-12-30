@@ -18,8 +18,8 @@
  *   0xfe COMMON (DualCoPro identify)
  *   0xff DUAL_ERR
  *
- * Lizenz: GPL-2.0-or-later (CUL32-HM-Projekt). Spec aus CULFW32 +
- * piVCCU GPLv2-Sourcen + empirisch verifizierte strace-Captures.
+ * Known from the piVCCU sources (GPL-2.0-or-later), from CULFW32 and from
+ * recorded traffic between eQ-3's programs and a module.
  */
 
 #ifndef CUL32HM_FRAME_H

@@ -12,8 +12,8 @@
  *   Concentrator-select-Loop ── socketpair[0] (t->fd) ── socketpair[1] ── 2 Worker-Threads ── libusb-bulk-EP ── Chip
  *
  * Der Concentrator kennt nur fd-basierte Transports. socketpair-Bridge
- * tarnt libusb-Async als char-device: rx_thread pollt Bulk-IN, tx_thread
- * liest aus socketpair und feuert Bulk-OUT.
+ * tarnt libusb-Async als char-device: rx_thread hält immer mehrere Bulk-IN
+ * offen, tx_thread liest aus socketpair und feuert Bulk-OUT.
  *
  * ── Probe-Tabelle ──
  *
@@ -62,11 +62,13 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -100,11 +102,19 @@
 #define FTDI_BITMODE_CBUS       0x20
 
 /* ── Bulk IO Tuning ─────────────────────────────────────────────────── */
-#define USB_BULK_RX_BUF         512
-#define USB_BULK_RX_TIMEOUT_MS  200
+#define USB_BULK_RX_BUF         512     /* room for the largest packet */
+#define USB_RX_WAKE_MS          200     /* so often rx_thread looks whether it has to stop */
 #define USB_BULK_TX_TIMEOUT_MS  1000
 #define USB_MAX_RX_ERRORS       100     /* in a row, 10 ms apart ≈ 1 s */
 #define USB_MAX_TX_STALLS       5       /* timeouts in a row without progress */
+
+/* So many reads are open at any time.  If the device is reset from outside, e.g. with
+ * usbreset, the kernel takes the interface away from us and gives it back with the next
+ * transfer without a word, but the chip has forgotten its data rate.  Only the reads
+ * that were open at that moment end with an error.  One is not enough: an FT232
+ * completes a read every 2 ms, with data or without, and leaves a gap each time.  With
+ * 32, a reset goes unnoticed only if rx_thread does not get to run for about 60 ms. */
+#define USB_READS               32
 
 /* ── Probe-Tabelle ──────────────────────────────────────────────────── */
 
@@ -448,43 +458,110 @@ static void usb_link_lost(struct usb_priv *p, const char *what, int r)
     shutdown(p->sv_worker, SHUT_RDWR);
 }
 
+struct usb_read {
+    struct libusb_transfer *t;
+    int                     done;       /* an int, because libusb waits for it */
+    int                     result;     /* then 0 or LIBUSB_ERROR_... */
+    uint8_t                 buf[USB_BULK_RX_BUF];
+};
+
+/* tx_thread can be the one that handles the event, hence the atomics. */
+static bool read_is_done(const struct usb_read *rd)
+{
+    return __atomic_load_n(&rd->done, __ATOMIC_ACQUIRE);
+}
+
+static void read_finish(struct usb_read *rd, int result)
+{
+    rd->result = result;
+    __atomic_store_n(&rd->done, 1, __ATOMIC_RELEASE);
+}
+
+static void LIBUSB_CALL read_cb(struct libusb_transfer *t)
+{
+    int result = LIBUSB_ERROR_IO;
+    if (t->status == LIBUSB_TRANSFER_COMPLETED) result = 0;
+    if (t->status == LIBUSB_TRANSFER_NO_DEVICE) result = LIBUSB_ERROR_NO_DEVICE;
+    if (t->status == LIBUSB_TRANSFER_STALL)     result = LIBUSB_ERROR_PIPE;
+    read_finish(t->user_data, result);
+}
+
+static void read_start(struct usb_read *rd)
+{
+    __atomic_store_n(&rd->done, 0, __ATOMIC_RELAXED);
+    int r = libusb_submit_transfer(rd->t);
+    if (r < 0) {
+        rd->t->actual_length = 0;
+        read_finish(rd, r);
+    }
+}
+
+static void read_wait(struct usb_priv *p, struct usb_read *rd)
+{
+    struct timeval tv = { .tv_usec = USB_RX_WAKE_MS * 1000 };
+    int r = libusb_handle_events_timeout_completed(p->ctx, &tv, &rd->done);
+    if (r < 0 && r != LIBUSB_ERROR_INTERRUPTED) usleep(10 * 1000);
+}
+
+/* What has been received goes to the reader, also if the read ended with an error. */
+static void read_forward(struct usb_priv *p, struct usb_read *rd)
+{
+    int got = rd->t->actual_length;
+    if (p->chip == CHIP_FTDI)
+        got = ftdi_strip_status_bytes(rd->buf, got, p->ep_in_max_pkt);
+    for (int off = 0; off < got && !p->stop_flag;) {
+        ssize_t w = write(p->sv_worker, rd->buf + off, (size_t)(got - off));
+        if (w >= 0) off += (int)w;
+        else if (errno != EINTR) p->stop_flag = 1;      /* reader has closed its side */
+    }
+}
+
 static void *rx_thread(void *arg)
 {
     struct usb_priv *p = arg;
-    uint8_t buf[USB_BULK_RX_BUF];
-    int errors = 0;
-    while (!p->stop_flag) {
-        int got = 0;
-        int r = libusb_bulk_transfer(p->handle, p->ep_in,
-                                     buf, sizeof(buf),
-                                     &got, USB_BULK_RX_TIMEOUT_MS);
-        if (p->stop_flag) break;
+    struct usb_read reads[USB_READS] = { 0 };
+    int n = 0, errors = 0;
 
-        /* A transfer that times out can still have received data: the timeout
-         * runs from its start, so it may strike between two packets of the
-         * same frame.  libusb reports what it got ("do not assume that timeout
-         * conditions indicate a complete lack of I/O") — it must not be lost. */
-        if (got > 0 && p->chip == CHIP_FTDI) {
-            got = ftdi_strip_status_bytes(buf, got, p->ep_in_max_pkt);
-        }
-        ssize_t off = 0;
-        while (off < got && !p->stop_flag) {
-            ssize_t w = write(p->sv_worker, buf + off, got - off);
-            if (w < 0) {
-                if (errno == EINTR) continue;
-                p->stop_flag = 1;           /* reader has closed its side */
-                break;
-            }
-            off += w;
-        }
+    /* A read ends with a short packet, or when it is full.  With the length of one packet
+     * it ends with each packet; in a longer one, data that just fills a packet would wait
+     * for the next byte. */
+    int len = p->ep_in_max_pkt < USB_BULK_RX_BUF ? p->ep_in_max_pkt : USB_BULK_RX_BUF;
 
-        if (r == 0 || r == LIBUSB_ERROR_TIMEOUT) { errors = 0; continue; }
-        if (r == LIBUSB_ERROR_NO_DEVICE || r == LIBUSB_ERROR_PIPE ||
-            ++errors >= USB_MAX_RX_ERRORS) {
-            usb_link_lost(p, "bulk IN failed", r);
+    for (; n < USB_READS; n++) {
+        struct usb_read *rd = &reads[n];
+        rd->t = libusb_alloc_transfer(0);
+        if (!rd->t) {
+            usb_link_lost(p, "bulk IN failed", LIBUSB_ERROR_NO_MEM);
             break;
         }
-        usleep(10 * 1000);
+        /* no time limit, otherwise they would all run out at the same moment */
+        libusb_fill_bulk_transfer(rd->t, p->handle, p->ep_in, rd->buf, len, read_cb, rd, 0);
+        read_start(rd);
+    }
+
+    /* They are completed in the order in which they were started. */
+    for (int i = 0; !p->stop_flag; i = (i + 1) % USB_READS) {
+        struct usb_read *rd = &reads[i];
+        while (!read_is_done(rd) && !p->stop_flag) read_wait(p, rd);
+        if (p->stop_flag) break;
+        read_forward(p, rd);
+        if (rd->result == 0) {
+            errors = 0;
+        } else if (rd->result == LIBUSB_ERROR_NO_DEVICE || rd->result == LIBUSB_ERROR_PIPE ||
+                   ++errors >= USB_MAX_RX_ERRORS) {
+            usb_link_lost(p, "bulk IN failed", rd->result);
+            break;
+        } else {
+            usleep(10 * 1000);
+        }
+        read_start(rd);
+    }
+
+    for (int i = 0; i < n; i++)
+        if (!read_is_done(&reads[i])) libusb_cancel_transfer(reads[i].t);
+    for (int i = 0; i < n; i++) {
+        while (!read_is_done(&reads[i])) read_wait(p, &reads[i]);
+        libusb_free_transfer(reads[i].t);
     }
     return NULL;
 }

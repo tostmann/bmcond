@@ -24,10 +24,10 @@ What this covers
 ──────────────────────────────────────────────────────────────────────────
 
 bmcond (busmatic-concentrator) is a userspace daemon that connects
-HomeMatic and HomeMatic IP radio modules to eQ-3's `multimacd` or, for
-HomeMatic IP alone, directly to `HMIPServer`.  It is written in C and
-neither includes nor links any eQ-3 program.  It links against these
-libraries, which are not part of this repository:
+HomeMatic and HomeMatic IP radio modules to eQ-3's `multimacd`, or
+directly to `rfd` and `HMIPServer`.  It is written in C and neither
+includes nor links any eQ-3 program.  It links against these libraries,
+which are not part of this repository:
 
 - glibc (LGPL-2.1-or-later)
 - libusb-1.0 (LGPL-2.1-or-later)
@@ -49,16 +49,23 @@ behaviour:
 - HB-RF-ETH firmware (Alexander Reinert, CC BY-NC-SA 4.0):
   how the box handles its session numbers
 - AskSinPP (pa-pa, CC BY-NC-SA 3.0 DE): cross-check of the layout of
-  AskSin frames, which bmcond passes on without decoding them
+  AskSin frames
+- FIPS 197: the AES cipher (`aes128.c`)
 
 Further details come from eQ-3's own programs and their traffic with a
 radio module; see the comments in `copro_query.c` and `copro_query.h`.
+
+With `--bidcos`, bmcond does the part of BidCoS that `multimacd` does
+otherwise.  `bidcos_mac.c` was written from a description of what
+`multimacd` does, not from its code.  The description is based on the
+source published in OpenCCU-Base (Homematic Software Lizenz 2.0), on test
+runs of the program, and on recorded radio traffic.
 
 ──────────────────────────────────────────────────────────────────────────
 Third-party material at runtime (not part of this repository)
 ──────────────────────────────────────────────────────────────────────────
 
-- eQ-3's `multimacd` and `HMIPServer`, under eQ-3's own licence terms.
+- eQ-3's `multimacd`, `rfd` and `HMIPServer`, under eQ-3's own licence terms.
   bmcond exchanges bytes with them over a pseudo terminal; it neither
   links nor redistributes them.
 - HomeMatic and HomeMatic IP radio hardware, see the table in

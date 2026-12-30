@@ -45,7 +45,7 @@
 
 /* ─── Probe-Panel ─────────────────────────────────────────────────────
  *
- * Quellen-Recon (siehe HmIP-RE / CULFW32):
+ * What it asks:
  *   dst=0xfe (COMMON) cmd=0x01 IDENTIFY        — auf jedem DualCoPro
  *   dst=0x02 (HMIP)   cmd=0x19 GET_ADAPTER_MIC — HmIP-only-Diag (sicher)
  *   dst=0x02 (HMIP)   cmd=0x03 SEND_PROTOCOL_FRAME — TX-Versuch (RF-aktiv)
@@ -73,7 +73,7 @@ struct probe_step {
  * versuchen das zu TX-en und mit Status-Code antworten; ein CC1101-only
  * Modul sollte den Frame am HmIP-Stack-Entry rejecten (anderer
  * Status-Code oder Stille).  ⚠ Erzeugt RF-Aktivität wenn HmIP-Hardware
- * vorhanden — Test im Lab ohne Pair-Beziehung zu sensitiven Aktoren! */
+ * vorhanden, also nicht neben wichtigen angelernten Aktoren benutzen! */
 static const uint8_t hmip_send_protocol_garbage[24] = {
     0x10, 0x01,                                     /* mtype=adapter→dev, scmd=STATE */
     0x00, 0x00, 0x00, 0x01,                         /* ZielDevHmid (4B) */

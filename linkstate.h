@@ -12,7 +12,8 @@
  * "up" means that the transport is connected to its peer (the HB-RF-ETH box
  * answers, TCP is connected, the USB or UART device is open) and, with
  * --start-app, that the module's application is running.  It does not prove
- * that the module still answers — see unanswered_ms.
+ * that the module still answers — see unanswered_ms.  With --bidcos/--hmip a
+ * module that stops answering does not stay "up" for more than a few seconds.
  */
 
 #ifndef BUSMATIC_LINKSTATE_H
@@ -36,7 +37,9 @@ struct link_info {
     unsigned losses;         /* how often an established link was lost */
     char     module[32];     /* last identification seen by bmcond itself */
     unsigned module_starts;  /* how often bmcond started the application */
-    bool     client;         /* somebody holds the PTY open */
+    bool     client;         /* somebody holds the PTY open, or one of the two */
+    int      bidcos_client;  /* with --bidcos/--hmip, one by one: 1 or 0, */
+    int      hmip_client;    /* -1 = there is no such port */
     int64_t  last_rx_ms;     /* age of the last byte from the module, -1 = none yet */
     int64_t  unanswered_ms;  /* age of the oldest byte handed to the transport
                               * since the module last sent anything, -1 = none.
@@ -60,6 +63,7 @@ link_state_t link_get_state(void);
 const char  *link_state_name(link_state_t s);
 
 void link_note_client(bool present);
+void link_note_ports(int bidcos_client, int hmip_client);
 void link_note_module(const char *tag, bool started);
 
 void link_count_rx(size_t passed, size_t discarded);

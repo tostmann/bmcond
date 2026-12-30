@@ -9,7 +9,9 @@
 #include <time.h>
 
 static pthread_mutex_t  g_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct link_info g_li;            /* the *_ms members are unused here */
+static struct link_info g_li = {         /* the *_ms members are unused here */
+    .bidcos_client = -1, .hmip_client = -1,
+};
 static uint64_t         g_since;         /* 0 = never set */
 static uint64_t         g_last_rx;       /* 0 = none yet */
 static uint64_t         g_unanswered;    /* 0 = nothing outstanding */
@@ -74,6 +76,15 @@ void link_note_client(bool present)
 {
     pthread_mutex_lock(&g_mu);
     g_li.client = present;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void link_note_ports(int bidcos_client, int hmip_client)
+{
+    pthread_mutex_lock(&g_mu);
+    g_li.bidcos_client = bidcos_client;
+    g_li.hmip_client = hmip_client;
+    g_li.client = bidcos_client > 0 || hmip_client > 0;
     pthread_mutex_unlock(&g_mu);
 }
 

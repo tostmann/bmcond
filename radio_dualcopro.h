@@ -11,7 +11,7 @@
 #ifndef CUL32HM_RADIO_DUALCOPRO_H
 #define CUL32HM_RADIO_DUALCOPRO_H
 
-#include <signal.h>
+#include <stdatomic.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -66,6 +66,8 @@ typedef struct {
 /* Same as radio_dualcopro_boot_to_app(), for a module that somebody else is
  * already talking to:
  *   settle_ms  how long to discard input before the first probe, 0 = not at all
+ *   ask_first  destination of the first probe, HMU_DST_COMMON unless the module
+ *              has just reported on HMU_DST_OS.  The other one follows.
  *   ev         returns the start message so that it can be passed on (may be
  *              NULL).  HMIPServer sets the module up again when it sees that
  *              message; if it is swallowed, it keeps talking to a module that
@@ -73,15 +75,21 @@ typedef struct {
  *   stop       give up as soon as this becomes non-zero (may be NULL).  Probing
  *              a mute module takes 9 s, longer than anybody waits for a daemon
  *              to end. */
-int radio_dualcopro_start_app(int fd, int settle_ms,
+int radio_dualcopro_start_app(int fd, int settle_ms, uint8_t ask_first,
                               char *app_tag_out, size_t app_tag_cap,
                               radio_start_event_t *ev,
-                              const volatile sig_atomic_t *stop);
+                              const atomic_int *stop);
 
 /* 1 if this is the message a module sends when its bootloader has started, i.e.
  * when the module was reset.  Nothing but a start command gets it out again. */
 int radio_dualcopro_is_bootloader_event(uint8_t dst, const uint8_t *payload,
                                         size_t plen);
+
+/* 1 if this is the message a module sends when its application has started.  If
+ * nobody has asked for it, the module was reset and left its bootloader without
+ * our help. */
+int radio_dualcopro_is_application_event(uint8_t dst, const uint8_t *payload,
+                                         size_t plen);
 
 /* 1 wenn der Tag eine DualCoPro-Application meldet ("DualCoPro_App", auch
  * die DUAL_ERR-Pseudo-Variante aus boot_to_app).  Nur diese Firmware

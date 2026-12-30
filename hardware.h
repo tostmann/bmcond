@@ -26,9 +26,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* USB-Identifikatoren aller HM-Funk-Sticks die wir am userspace-Ende
- * gegen unseren Concentrator betreiben können. Quelle: piVCCU-Sourcen
- * (refs/piVCCU/hb_rf_usb*.c) plus Live-Inspektion am Pi5 (lsusb 2026-05-03). */
+/* USB IDs of the radio modules and adapters for HomeMatic that bmcond can
+ * open itself.  Source: piVCCU (hb_rf_usb.c, hb_rf_usb_2.c), and lsusb for
+ * the ones that were at hand. */
 
 #define HW_USB_VID_FTDI            0x0403
 #define HW_USB_VID_SILABS          0x10c4
@@ -53,9 +53,9 @@
  *   userspace-mode, kein crypto-lock). */
 #define HW_USB_PID_HMIP_RFUSB      0xc020
 
-/* Ioctls auf /dev/raw-uart (von refs/piVCCU/generic_raw_uart.h und ../hm.h).
- * Linux _IO/_IOW-Encoding ist Standard; Werte numerisch geprüft per Live-
- * Test (IOCGDEVINFO = 0x40407582). MAX_DEVICE_TYPE_LEN = 64. */
+/* Ioctls of /dev/raw-uart, from piVCCU (generic_raw_uart.h, hm.h).  The
+ * encoding is that of Linux' _IO/_IOW; compared with a running driver
+ * (IOCGDEVINFO = 0x40407582).  MAX_DEVICE_TYPE_LEN = 64. */
 #define HW_IOCTL_MAGIC             'u'
 #define HW_DEVINFO_LEN             64
 /* _IOW(magic, 0x82, char[64])  →  size 64 << 16 | dir 1 << 30 | 'u'<<8 | 0x82 */

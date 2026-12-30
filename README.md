@@ -1,11 +1,19 @@
 # bmcond — userspace radio transport for HomeMatic
 
 `bmcond` (busmatic-concentrator) is a small userspace daemon that
-bridges a HomeMatic / HomeMatic-IP radio module to `multimacd` over a
-plain PTY — or, for HomeMatic IP alone, directly to `HMIPServer`.  It
-replaces the piVCCU kernel-driver chain
-(`hb_rf_usb_2.ko`, `hb_rf_eth.ko`, `generic_raw_uart.ko`) with a
-process running entirely in userspace.
+connects a HomeMatic / HomeMatic-IP radio module to the programs that
+use it.  It replaces the piVCCU kernel-driver chain (`hb_rf_usb_2.ko`,
+`hb_rf_eth.ko`, `generic_raw_uart.ko`) with a process running entirely
+in userspace.  There are three ways to use it:
+
+| Programs behind `bmcond` | Options | For |
+| --- | --- | --- |
+| `multimacd` (then `rfd`, `HMIPServer`) | `--raw-uart` | the usual setup, only without the kernel drivers |
+| `rfd` and `HMIPServer` | `--bidcos`, `--hmip` | classic HomeMatic and HomeMatic IP without `multimacd` and `eq3_char_loop` |
+| `HMIPServer` | `--raw-uart --start-app` or `--hmip` | HomeMatic IP only |
+
+The two ways without `multimacd` are the ones that are developed further,
+and bugs will only be fixed there.
 
 ```
    ┌──────────┐    ┌───────┐    ┌─────────────────┐
@@ -19,12 +27,14 @@ process running entirely in userspace.
 ```
 
 Pure C, single binary, links against glibc, libusb-1.0 and libcjson.
-No kernel-module dependency.  `bmcond` passes the bytes between the
-transport and the PTY on unchanged.  It speaks the module's protocol
-only to identify the module, to update its firmware and, with
-`--start-app`, to keep its application running.  The Mac-Layer
-(LLMAC, DUTY-cycle, CSMA-CA, AES, retransmit) is owned by
-`multimacd`.
+No kernel-module dependency.
+
+With `--raw-uart` the bytes between the transport and the PTY are passed
+on unchanged.  `bmcond` speaks the module's protocol only to identify
+the module, to update its firmware and, with `--start-app`, to keep its
+application running.  The Mac-Layer (LLMAC, DUTY-cycle, CSMA-CA, AES,
+retransmit) is owned by `multimacd`.  With `--bidcos` that layer is part
+of `bmcond` itself.
 
 ## Why a separate transport process
 
@@ -93,11 +103,15 @@ busmatic-concentrator -E 192.168.1.50 --raw-uart=/dev/raw-uart
 busmatic-concentrator -N culfw32.local:2327 --raw-uart=/dev/raw-uart
 ```
 
-`-h` shows the full option list.  `--raw-uart=PATH` is mandatory:
-it tells `bmcond` where to symlink the PTY slave so `multimacd`
-can open it as its `Coprocessor Device Path`.  The path appears once
-the module is connected (with `--start-app`: once its application is
-running), so a start script can wait for it.
+`-h` shows the full option list.  `--raw-uart=PATH` (or `--bidcos` and
+`--hmip`, see below) is mandatory: it tells `bmcond` where to symlink
+the PTY slave so `multimacd` can open it as its `Coprocessor Device
+Path`.  The path appears once the module is connected (with
+`--start-app`: once its application is running), so a start script can
+wait for it.
+
+`-V` logs every byte, and with them the keys of your installation.  Do not
+post such a log anywhere.
 
 `-C` is optional; if set, `bmcond` writes
 `/etc/config/rfd.conf` (so `rfd` finds the modulator) and
@@ -125,13 +139,160 @@ docker run -v /dev/bus/usb:/dev/bus/usb --device-cgroup-rule 'c 189:* rmw' ...
 
 In Compose these are `volumes:` and `device_cgroup_rules:`.
 
+## rfd and HMIPServer without multimacd
+
+```sh
+busmatic-concentrator -E 192.168.1.50 --bidcos=/run/bidcos --hmip=/run/hmip
+```
+
+`bmcond` then does what `multimacd` did: it shares the module between the
+two servers and does the timing-critical part of BidCoS for `rfd`.  It
+repeats telegrams, acknowledges the devices, wakes them up, tells them
+the time, and signs and checks signatures (AES).  Neither `multimacd`
+nor its kernel module `eq3_char_loop` is needed.  Do not run `multimacd`
+at the same time.
+
+The module has to run the application for both protocols
+(`DualCoPro_App`).  `bmcond` starts it.  An HM-MOD-RPI-PCB may still have
+its original firmware, which cannot do this; see the next section for the
+update.
+
+- `rfd.conf`:
+
+  ```
+  [Interface 0]
+  Type = CCU2
+  ComPortFile = /run/bidcos
+  AccessFile = /dev/null
+  ResetFile = /dev/null
+  ```
+
+  together with `Improved Coprocessor Initialization = true` in the
+  general part.  `-C` writes the `[Interface 0]` section, but without the
+  last two lines; with this setting `rfd` does not need them.
+- `HMIPServer`: `Adapter.1.Port=/run/hmip` and
+  `-Dgnu.io.rxtx.SerialPorts=/run/hmip`.
+
+Both paths appear when the module is ready.  One of the two options is
+enough if only one of the servers is used.
+
+If the installation ran with `multimacd` until now, start `rfd` with the
+files it had (`Key File`, `Address File` and `Device Files Dir` in
+`rfd.conf`).  The devices do not have to be paired again.
+
+`rfd` tells its settings (own address, keys, devices) only once, when it
+starts.  `bmcond` keeps them, so neither server has to be restarted after
+an outage or a restart of the module.  If `bmcond` itself is restarted,
+`rfd` and `HMIPServer` have to be restarted too.
+
+While the module cannot be used, `rfd` still gets an answer to each of
+its telegrams: they wait for the module for up to 2 seconds, a little
+longer if it is just coming back, and are then reported as failed.
+`bmcond` does not send them after that.  Only a telegram that was already
+on its way when the connection stalled cannot be called back.  It is
+reported as failed, but may still be transmitted once when the connection
+works again.
+
+A module that stops answering is asked again for 15 seconds, because on
+a bad network its answers may only be late.  After that it is reset, as
+far as the transport can do that.
+
+`HMIPServer` keeps the module busy twice for about 5 seconds, 1 and 10
+seconds after it has set it up, even if no HomeMatic IP device is paired.
+In my tests a BidCoS command then took up to 2.3 seconds.
+
+### What has been tested
+
+At an HM-MOD-RPI-PCB in an HB-RF-USB on a Raspberry Pi 5, with a BidCoS
+switching plug (HM-LC-Sw1-Pl-2), `rfd` 2.7.2 and `HMIPServer` 1.5.3 on
+one `bmcond`, all in one container without root rights:
+
+- 50 of 50 commands without a signature switched the plug (159 ms in the
+  median), and 49 of 50 signed ones (417 ms).  The plug did not answer
+  the signature of the other one, nor three repeats of the command.
+  Another receiver nearby heard all of these, and no answer either.
+  20 of 20 reports of the plug itself arrived.
+- Six resets of the module, with a signed command every 0.7 seconds:
+  none of the 263 commands was lost.  The one at the reset took 1.1 to
+  1.7 seconds.
+- 100 USB resets of the adapter by another program: `bmcond` noticed each
+  of them, and the module was ready again after 3 to 5 seconds.  The
+  command that is on its way at that moment is lost.
+- Four restarts of the container, two of them after killing it: the
+  first signed command worked after 4 to 6 seconds, `HMIPServer` was
+  connected after 12 to 14 seconds.
+- Six hours with a signed command every 20 seconds, and in turn a reset
+  of the module or a USB reset every 20 minutes: of 1,593 commands, one
+  was lost at each of the eight USB resets, and one without a
+  disturbance.  The plug answered three of the four attempts for that
+  one, but the module received only the third answer; another receiver
+  nearby heard all three.  The plug did not answer the signature that
+  followed, nor the last attempt, and the other receiver heard nothing
+  either.
+- The same with an earlier build: of 1,587 commands, one was lost at each
+  of the eight USB resets, and one without a disturbance.  The plug did
+  not answer the signature of that one, nor the repeats.  The other
+  receiver heard the signature and two repeats, and no answer either.
+- 20 minutes with this version and a signed command every 6 seconds, while
+  a wideband receiver recorded the channel: 194 of 199 commands got
+  through at once, the other five within a second.  Other HomeMatic IP
+  and MAX! devices were using the same channel.
+
+`HMIPServer` alone on `bmcond --hmip`, at the same module: after 21
+disturbances it had set the module up again by itself every time, within
+1.4 seconds after a reset or a standstill of the module, 3.1 seconds
+after a USB reset, 4.4 seconds after the USB port had been switched on
+again, and 9 seconds after a restart of the container.
+
+At an HmIP-RFUSB, with a small test program in place of `HMIPServer`:
+`bmcond --hmip` started the stick from its bootloader.  After each of 43
+USB resets, and after its USB port had been switched off for 2 and for 8
+seconds, the stick answered again within 3.2 seconds.
+
+At the same type of module on an HB-RF-ETH box, with an earlier build and
+without a paired device: the module could be used again about 2 seconds
+after a network outage of 20 seconds had ended, and about 15 seconds
+after the box had been switched on again.  Neither server had to be
+restarted.
+
+Against a simulated module:
+
+- `bmcond` and the original `multimacd` got the same input in 204 cases,
+  100 of them random sequences, and what they sent to the module and to
+  `rfd` was compared.  In 152 cases it was the same.  In the other 52
+  `bmcond` does something differently on purpose, or up to 0.1 seconds
+  later.  One example: if the answer to a signed telegram is lost and the
+  device repeats the telegram, `bmcond` answers again.
+- Three months of recorded traffic of a real installation were replayed.
+  99 % of the 88,618 transmissions were the same, to the byte and in
+  time.  The others are intended differences, or something is missing in
+  the recording.  `bmcond` also sent 1,444 transmissions that `multimacd`
+  had not sent, nearly all of them to devices that had repeated a signed
+  telegram because they had not heard the answer.  In 21 cases
+  `multimacd` had answered a device only after it had repeated its
+  telegram; `bmcond` answers at once.
+- The real `rfd` ran on `bmcond`: pairing, switching, signed commands with
+  the factory key and with a new one, restarts of the module and of `rfd`.
+- The real `rfd` and `HMIPServer` ran on one `bmcond` at the same time:
+  pairing, switching, signed commands, restarts of the module, and
+  outages.
+- An installation of `rfd` was moved from `multimacd` to `bmcond` and
+  back, with the factory key and with a key of its own.  Signed commands
+  worked at once, without pairing the device again.
+- Five stalls of a real network link were replayed with their original
+  timing, while a stand-in for `rfd` was sending.
+
+Not tested yet: HomeMatic IP devices with `--bidcos` or `--hmip`, `rfd`
+and `HMIPServer` at an HmIP-RFUSB, HB-RF-USB-2 or RPI-RF-MOD with these
+options, other BidCoS devices, in particular battery-powered ones, and
+firmware updates of BidCoS devices.
+
 ## HMIPServer without multimacd
 
 For an installation with HomeMatic IP devices only, `HMIPServer` can
 open the PTY itself.  `multimacd` and its kernel module `eq3_char_loop`
 are not needed then, and neither process needs root or a capability if
-the module is attached through the network.  Classic HomeMatic
-(BidCoS) devices still need `multimacd` and `rfd`.
+the module is attached through the network.
 
 **If the module is already in use, make a backup of the old installation
 and stop it first.**  When `HMIPServer` starts, it sets its own radio
@@ -147,6 +308,10 @@ busmatic-concentrator -E 192.168.1.50 --raw-uart=/run/raw-uart --start-app
 `multimacd` normally does that.  `--start-app` makes `bmcond` do it.
 In `HMIPServer`'s configuration set `Adapter.1.Port=/run/raw-uart`,
 and start Java with `-Dgnu.io.rxtx.SerialPorts=/run/raw-uart`.
+
+`--hmip=/run/raw-uart` can be used instead of these two options.
+`bmcond` then also notices when the module has stopped answering, and
+resets it.  This way has not been tested with a HomeMatic IP device yet.
 
 The module needs a firmware that knows HomeMatic IP, `DualCoPro_App`.
 An HM-MOD-RPI-PCB may still have its original one, `Co_CPU_App`, which
@@ -205,11 +370,11 @@ connection is fine: if a single answer is lost, or if it sends another
 command of its own at the wrong moment.  HomeMatic IP then does not work
 until the module is started the next time.  At the end it tells the module
 which devices it knows, and a lost answer there can leave one of them out.
-With `--start-app`, `bmcond` watches for both and makes `HMIPServer` begin
-again, at the latest about 13 seconds after the last of these commands.
-If that has not helped five times, the pauses get longer.  If the log of
-`bmcond` keeps saying `the client has not finished setting the module up`,
-restart `HMIPServer`.
+With `--start-app` or `--hmip`, `bmcond` notices both and makes
+`HMIPServer` begin again, at the latest about 13 seconds after the last
+of these commands.  If that has not helped five times, the pauses get
+longer.  If the log of `bmcond` keeps saying `has not finished setting
+the module up`, restart `HMIPServer`.
 
 On a heavily overloaded host `bmcond` can miss that `HMIPServer` has
 stopped, if `HMIPServer` takes more than about half a second to read an
@@ -282,7 +447,8 @@ the number of the group):
 SUBSYSTEM=="usb", ATTRS{idVendor}=="0403", ATTRS{idProduct}=="6f70", GROUP="plugdev", MODE="0660"
 ```
 
-In the tests with an HmIP-RFUSB `bmcond` ran as root.
+At an HmIP-RFUSB `bmcond` has run as root and as a normal user whose group
+may write to the device node.  This rule has not been tried there.
 
 ## JSON status API
 
@@ -294,12 +460,13 @@ tests.
 configuration and update the module's firmware.  `bmcond` therefore
 listens on `127.0.0.1` only.  To open it, set the address in the
 environment, e.g. `BMCOND_API_BIND=0.0.0.0`.  (Up to version 2026.9.1
-it listened on all addresses.)
+it listened on all addresses.)  `BMCOND_API_PORT` sets another port; 0
+switches the API off.
 
 | Endpoint | What |
 | --- | --- |
 | `GET /api/health` | liveness probe: the process is running, nothing more |
-| `GET /api/ready` | 200 if the connection to the module is up (with `--start-app`: and its application is running), 503 if not |
+| `GET /api/ready` | 200 if the connection to the module is up (with `--start-app`, `--bidcos` or `--hmip`: and its application is running), 503 if not |
 | `GET /api/status` | version, uptime, config-snapshot, `link` (same as `/api/ready`) |
 | `GET /api/effective` | merged runtime view (sources + slots + claim/verified caps) |
 | `GET /api/discover` | USB enumerate + mDNS scan for advertised radios |
@@ -324,18 +491,21 @@ it listened on all addresses.)
 | `state` | `up`, `down` (lost, reconnecting), `connecting` (not connected yet since the start) or `starting` (connected, but the module cannot be used yet) |
 | `for_s` | how long it has been in this state |
 | `reason` | why it is not `up` |
-| `client` | somebody has the PTY open |
+| `client` | somebody has the PTY open.  With `--bidcos` and `--hmip` there are also `bidcos_client` and `hmip_client` |
 | `module` | the last identification of the module, `module_starts` how often `bmcond` has started its application |
 | `losses` | how often the connection was lost |
 | `last_rx_s` | time since the module last sent something |
-| `unanswered_s` | time since the oldest command after which nothing came back.  A module that works answers every command; a value that keeps growing means it no longer reacts |
+| `unanswered_s` | time since the oldest command after which nothing came back.  A module that works answers every command; a value that keeps growing means it no longer reacts.  With `--bidcos` or `--hmip`, `state` changes after 3 seconds, because `bmcond` then sees to the module itself |
 | `rx_bytes`, `tx_bytes` | from and to the module; `rx_discarded` while no client was there, `tx_discarded` while the module could not be reached |
 
 A lost HB-RF-ETH box is noticed after 5 seconds, a TCP peer that
 vanishes without closing the connection after about 25 seconds, a closed
-TCP connection or an unplugged USB stick at once.  `bmcond` looks for a
-missing stick every 2 seconds, and it calls a TCP server again after
-1, 2, 4 … 30 seconds.
+TCP connection, an unplugged USB stick or a USB reset at once.  With
+`--bidcos` or `--hmip`, silence is noticed 3 seconds after the next
+command, whatever its cause, and `bmcond` itself sends a command every 10
+seconds.
+`bmcond` looks for a missing stick every 2 seconds, and it calls a TCP
+server again after 1, 2, 4 … 30 seconds.
 
 See `docs/sources_schema.md` for the persisted-source format.
 
@@ -359,6 +529,10 @@ symlink, done.
 
 ```
 concentrator.c        main(); arg-parsing; PTY+transport wiring
+port.[ch]             A PTY that stands in for the module's serial device
+direct.[ch]           --bidcos/--hmip: one module, two servers
+bidcos_mac.[ch]       The BidCoS MAC layer rfd expects from its module
+aes128.[ch]           AES-128 for the signatures
 hmip_setup.[ch]       Does HMIPServer get through with setting the module up?
 linkstate.[ch]        State of the connection to the module (/api/ready)
 api.[ch]              JSON status API on port 9126

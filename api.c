@@ -768,6 +768,8 @@ static cJSON *link_json(const struct link_info *li)
     add_seconds            (o, "for_s",  (int64_t)li->since_ms);
     cJSON_AddStringToObject(o, "reason", li->reason);
     cJSON_AddBoolToObject  (o, "client", li->client);
+    if (li->bidcos_client >= 0) cJSON_AddBoolToObject(o, "bidcos_client", li->bidcos_client);
+    if (li->hmip_client   >= 0) cJSON_AddBoolToObject(o, "hmip_client",   li->hmip_client);
     cJSON_AddStringToObject(o, "module", li->module);
     cJSON_AddNumberToObject(o, "module_starts", li->module_starts);
     cJSON_AddNumberToObject(o, "losses",        li->losses);
@@ -2111,7 +2113,7 @@ static int read_request(int fd, struct req *r)
     /* X-Ingress-Path — HA-Supervisor setzt diesen Header bei Ingress-Reverse-
      * Proxy (z.B. "/api/hassio_ingress/abc123").  Wir injizieren ihn als
      * <base href> ins HTML, damit relative URLs im Browser korrekt auflösen.
-     * Ohne Header (Direkt-Zugriff am Pi5) bleibt das Feld leer. */
+     * Ohne Header (direkter Zugriff) bleibt das Feld leer. */
     r->ingress_path[0] = 0;
     const char *ip = strcasestr(eol + 2, "X-Ingress-Path:");
     if (ip) {
