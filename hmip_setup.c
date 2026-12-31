@@ -22,6 +22,10 @@
  * the more often HMIPServer has to begin again without need. */
 #define READS_MS        500
 
+/* A telegram that comes sooner after the list of link partners than this may have
+ * been sent before HMIPServer had read that, see hmip_request(). */
+#define DOUBT_MS        1000
+
 /* Its commands about link partners and its telegrams wait in a queue.  The next
  * one follows the answer to the one before.  If HMIPServer does not get that, or
  * is setting the module up and does not take it, it follows after this time. */
@@ -81,6 +85,7 @@ static void watch(struct hmip_setup *s, uint64_t now)
     s->hmip.open = false;       /* a late answer does not belong to this setup */
     s->partner = (struct hmip_command){0};
     s->partner_lost = false;
+    s->doubt = (struct hmip_command){0};
     s->refused = 0;
 }
 
@@ -104,17 +109,34 @@ static bool from_queue(const struct hmip_command *c)
 
 static void hmip_request(struct hmip_setup *s, uint64_t now, const struct hmip_command *c)
 {
-    bool partner = from_queue(c) && c->cmd != HMIP_SEND, too_early;
+    bool telegram = c->cmd == HMIP_SEND;
+    bool partner = from_queue(c) && !telegram, too_early;
 
+    if (s->doubt.cmd && !s->doubt.open && from_queue(c)) {
+        /* It has taken the answer to that telegram, so it is not setting the module
+         * up any more.  Otherwise its queue would wait for longer than SETUP_MS.
+         * This comes soon enough: 10 s after every setup it sends something. */
+        s->unfinished = false;
+        s->doubt.cmd = 0;
+    }
     if (s->listed) {
         /* What comes before HMIPServer must have read the list shows that it may
-         * not have taken it.  If it has, beginning once more only costs time: that
-         * of the setup, and it adds the link partners that are still missing again.
-         * Only the first of them is sent as soon as it has read the list, unless its
-         * queue has been waiting: then this is the next one there. */
-        too_early = now - s->listed < READS_MS
-                 && !(partner && now >= s->queue_until + QUEUE_LATE_MS);
-        if (!too_early) s->unfinished = false;
+         * not have taken it.  If its queue has been waiting this is the next one
+         * there, and to begin once more only costs time: that of the setup, and it
+         * adds the link partners that are still missing again.  If not, the first
+         * link partner shows that it has read the list.  A telegram does not, but
+         * a device is about to answer that, and HMIPServer would not hear it while
+         * it begins once more.  So that has to wait until it is certain. */
+        uint64_t passed = now - s->listed;
+        bool waited = now < s->queue_until + QUEUE_LATE_MS;
+        bool doubt = telegram && !waited && passed < DOUBT_MS && s->unfinished;
+        too_early = passed < READS_MS && (waited || !from_queue(c));
+        if (doubt) {
+            s->doubt = *c;
+            s->due = now + SETUP_MS;
+        } else if (!too_early) {
+            s->unfinished = false;
+        }
         s->listed = 0;
     } else {
         /* It does not take the answer to the one before any more. */
@@ -126,7 +148,7 @@ static void hmip_request(struct hmip_setup *s, uint64_t now, const struct hmip_c
     if (too_early && s->unfinished && (from_queue(c) || !s->due)) s->due = now;
 
     if (partner) s->queue_until = now + QUEUE_PARTNER_MS;
-    else if (c->cmd == HMIP_SEND) s->queue_until = now + QUEUE_TELEGRAM_MS;
+    else if (telegram) s->queue_until = now + QUEUE_TELEGRAM_MS;
     /* This is what follows its questions, with or without the answers. */
     if (c->cmd == HMIP_SET_ADDRESS) s->common.open = false;
 
@@ -173,6 +195,7 @@ void hmip_setup_answer(struct hmip_setup *s, uint64_t now, uint8_t dst, uint8_t 
     bool again = status == STATUS_BUSY && cnt == last->cnt && now + READS_MS < s->queue_until;
     if (dst == HMU_DST_HMIP && cnt == s->partner.cnt && (status != STATUS_BUSY || again))
         s->partner.open = false;
+    if (dst == HMU_DST_HMIP && cnt == s->doubt.cnt) s->doubt.open = false;
     if (!last->open || cnt != last->cnt) return;
     if (dst == HMU_DST_COMMON && status != STATUS_OK) return;   /* it still has to know */
     last->open = false;

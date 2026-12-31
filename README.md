@@ -280,7 +280,24 @@ one `bmcond`, without root rights:
 
 A user reports that 26 HomeMatic IP devices work with `--hmip` of 2026.12.2
 at the same type of module ([report](https://github.com/rootless-stack/openccu-lite/issues/6#issuecomment-8235752903)).
-I have not tested HomeMatic IP devices myself.
+
+I have tested one myself, a radiator thermostat (HmIP-eTRV-C), with
+`HMIPServer` 1.5.3 on `bmcond --hmip` at the module in the HB-RF-USB:
+
+- Pairing it, and 12 of 12 commands while nothing was disturbed.
+- Four resets of the module and seven USB resets of the adapter, each
+  followed by a command as soon as the module was set up again, and by one
+  or two more: 30 of 30.  With 2026.12.3 `HMIPServer` reported the first
+  one as failed after each of eight resets.  With 2026.12.4 it took 12 to
+  15 seconds if the reset had cut off the telegram that `HMIPServer` sends
+  by itself ten seconds after the setup, otherwise at most 2.2 seconds.
+- Together with `rfd` and the switching plug, commands to both at the same
+  time, also during a reset of the module and a USB reset: 134 of 134
+  signed commands to the plug and 27 of 27 to the thermostat.  One of these
+  27 was reported as failed although the thermostat had got it, because it
+  came before `HMIPServer` had set the module up again.  While the module
+  was busy with the thermostat, a command to the plug took up to 2.4
+  seconds instead of 0.4.
 
 `HMIPServer` alone on `bmcond --hmip`, at the same module and with
 2026.12.2: after 21 disturbances it had set the module up again by itself
@@ -359,7 +376,7 @@ and start Java with `-Dgnu.io.rxtx.SerialPorts=/run/raw-uart`.
 
 `--hmip=/run/raw-uart` can be used instead of these two options.
 `bmcond` then also notices when the module has stopped answering, and
-resets it.  I have not tested this way with a HomeMatic IP device, but a
+resets it.  I have tested this way with one HomeMatic IP device, and a
 user [reports][hmip] that 26 of them work.
 
 The module needs a firmware that knows HomeMatic IP, `DualCoPro_App`.
@@ -398,8 +415,12 @@ exists, look at these first:
 
 The PTY stays open, and `HMIPServer` goes on reporting its interface as
 connected.  Watch `GET /api/ready` instead (see below).  Commands sent
-during the outage are dropped, not delivered late.  After the reconnect
-`bmcond` looks at the module:
+during the outage are dropped, not delivered late.  A command that comes
+before `HMIPServer` has set the module up again can fail as well, even if
+the device gets it; in my tests that was up to about two seconds after a
+reset.  `HMIPServer` reports such a command as failed after 15 seconds and
+sends nothing else until then.  After the reconnect `bmcond` looks at the
+module:
 
 - If the module has been restarted (power loss, restart of the
   HB-RF-ETH box), `bmcond` starts its application and passes the
@@ -475,6 +496,12 @@ the adapter, and after the USB port had been switched off for 2 and for 8
 seconds.  The original `multimacd`, without `--start-app`, has been tested
 at this adapter too.  The module answered it again 2 to 3 seconds after a
 USB reset, and after the port had been switched off.
+
+With 2026.12.4, `--start-app` and a radiator thermostat (HmIP-eTRV-C) at
+this adapter, a command given as soon as the module was set up again
+arrived after each of eight resets of the module or of the adapter.  With
+2026.12.3 `HMIPServer` reported it as failed after each of four.  Of 24
+other commands one was lost: the module gave it up after 1.3 seconds.
 
 A module on the GPIO pins of a Raspberry Pi is used with `-t`, too.  This
 has not been tested here with `HMIPServer`, but there is a

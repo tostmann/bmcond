@@ -45,6 +45,8 @@ struct hmip_setup {
     uint64_t listed;        /* when it got the list; 0 = not yet, or it has gone on */
     struct hmip_command common, adapter, hmip;  /* its last command to each part */
     struct hmip_command partner;                /* the last one about a link partner */
+    struct hmip_command doubt;                  /* a telegram so soon after the list that
+                                                 * it may not have taken that */
     uint64_t queue_until;   /* its queue waits so long for an answer it may not take */
     int      refused;       /* so often in a row "busy" to a command of the setup */
     int      owed;          /* commands to the HomeMatic IP part without an answer; … */
