@@ -20,7 +20,8 @@
  *
  * 2. --bidcos=PATH and --hmip=PATH make bmcond take the place of multimacd: rfd
  *    and HMIPServer open one PTY each and share the module (pump_run_direct,
- *    direct.c).  The BidCoS MAC layer is then ours (bidcos_mac.c).
+ *    direct.c).  The BidCoS MAC layer is then ours (bidcos_mac.c).  A server in
+ *    another container cannot see the PTY; unix:PATH is a socket instead.
  *
  * Besides that: starting the module's application on request (-C,
  * --start-app), an optional .eq3 firmware update, and confgen output for
@@ -1070,13 +1071,14 @@ static void pump_start_direct(struct pump *p)
     p->state_lost = false;      /* direct.c keeps it in mind from here on */
 }
 
-/* … and as soon as it has answered, let the servers in. */
-static void pump_finish_direct(struct pump *p)
+/* … and as soon as it has answered, let the servers in.  Returns -1 if that is not
+ * possible. */
+static int pump_finish_direct(struct pump *p)
 {
     if (direct_ready(p->direct)) {
         p->ask_end = 0;
         p->failed = false;
-        direct_begin(p->direct);            /* first, as in pump_start() */
+        if (direct_begin(p->direct) < 0) return -1; /* first, as in pump_start() */
         link_move(LINK_STARTING, LINK_UP, NULL);    /* unless lost again */
     } else if (mono_ms() >= p->ask_end) {
         p->ask_end = 0;
@@ -1085,6 +1087,7 @@ static void pump_finish_direct(struct pump *p)
     } else if (direct_silent(p->direct)) {
         direct_module_late(p->direct);      /* ask again from the beginning */
     }
+    return 0;
 }
 
 /* Module → client.  Returns -1 if the transport is gone. */
@@ -1204,6 +1207,15 @@ static void pump_peer(struct pump *p)
     }
 }
 
+/* Has the link come back while we were waiting?  Then the module has to be started
+ * before anybody reads what it sends.  Otherwise pump_peer() would take its hello
+ * for one from before. */
+static bool pump_has_to_start(const struct pump *p)
+{
+    return atomic_load(&g_peer_back)
+        || (link_get_state() == LINK_STARTING && !p->ask_end && mono_ms() >= p->start_at);
+}
+
 static void pump_stopped(void)
 {
     struct link_info li;
@@ -1246,9 +1258,7 @@ static int pump_run(struct pump *p)
             fprintf(stderr, "shim: poll: %s\n", strerror(errno));
             break;
         }
-        /* The link came back while we were waiting: the module has to be
-         * started before anybody reads what it sends. */
-        if (link_get_state() == LINK_STARTING && mono_ms() >= p->start_at) continue;
+        if (pump_has_to_start(p)) continue;
 
         if (pfd[0].revents && pump_from_module(p) < 0) break;
         if (p->hold.until && mono_ms() >= p->hold.until) pump_end_hold(p);
@@ -1264,6 +1274,7 @@ static int pump_run(struct pump *p)
 /* --bidcos/--hmip: direct.c serves the two ports. */
 static int pump_run_direct(struct pump *p)
 {
+    int rc = 0;
     hmu_decoder_init(&p->watch, watch_on_frame, p);
     cap_open();
 
@@ -1274,23 +1285,21 @@ static int pump_run_direct(struct pump *p)
          * for any other reason. */
         if (!pump_module_usable(p)) direct_module_down(p->direct);
         if (link_get_state() == LINK_STARTING) {
-            if (p->ask_end) pump_finish_direct(p);
+            if (p->ask_end) rc = pump_finish_direct(p) < 0;
             else if (mono_ms() >= p->start_at) pump_start_direct(p);
         }
-        if (g_stop) break;
+        if (g_stop || rc) break;
 
         int ev = direct_poll(p->direct, p->t->fd,
                              pump_module_usable(p) ? PUMP_POLL_MS : PUMP_POLL_NO_LINK_MS);
         if (ev < 0) break;
-        /* as in pump_run() */
-        if (link_get_state() == LINK_STARTING && !p->ask_end && mono_ms() >= p->start_at)
-            continue;
+        if (pump_has_to_start(p)) continue;
         if (ev && pump_from_module(p) < 0) break;
         if (!p->ask_end && direct_silent(p->direct) && pump_silent(p) < 0) break;
     }
 
     pump_stopped();
-    return 0;
+    return rc;
 }
 
 /* ─── CLI parsing helpers ────────────────────────────────────────────── */
@@ -1375,6 +1384,10 @@ static void usage(const char *prog)
         "  --hmip=PATH          Symlink to the PTY for HMIPServer (Adapter.1.Port)\n"
         "                       One of the two is enough.  They appear as soon as the\n"
         "                       module can be used; --start-app is implied.\n"
+        "  --bidcos=unix:PATH   The same with a Unix socket instead of a PTY, for servers\n"
+        "  --hmip=unix:PATH     in other containers.  PATH has to be absolute.  rfd and\n"
+        "                       HMIPServer cannot open a socket; a helper such as socat\n"
+        "                       has to make a PTY of it where they run.\n"
         "\n"
         "Identity snapshot (for confgen and the JSON API):\n"
         "  -H HMID              3 bytes hex                (default: 32f1df)\n"
@@ -1572,7 +1585,25 @@ int main(int argc, char *argv[])
         usage(argv[0]);
         return 2;
     }
-    if (two_ports && !strcmp(bidcos_link, hmip_link)) {
+    if (port_socket_path(raw_uart_link)) {
+        fprintf(stderr, "CONC: --raw-uart cannot be a socket: multimacd needs a terminal, "
+                        "and for HMIPServer there is --hmip\n");
+        return 2;
+    }
+    const char *bidcos_socket = port_socket_path(bidcos_link);
+    const char *hmip_socket   = port_socket_path(hmip_link);
+    const char *fault = bidcos_socket ? port_socket_fault(bidcos_socket) : NULL;
+    if (fault) {
+        fprintf(stderr, "CONC: --bidcos=%s: %s\n", bidcos_link, fault);
+        return 2;
+    }
+    fault = hmip_socket ? port_socket_fault(hmip_socket) : NULL;
+    if (fault) {
+        fprintf(stderr, "CONC: --hmip=%s: %s\n", hmip_link, fault);
+        return 2;
+    }
+    if (two_ports && !strcmp(bidcos_socket ? bidcos_socket : bidcos_link,
+                             hmip_socket ? hmip_socket : hmip_link)) {
         fprintf(stderr, "CONC: --bidcos and --hmip need a path each\n");
         return 2;
     }
@@ -1804,9 +1835,12 @@ int main(int argc, char *argv[])
             .backends = &cgbe, .n_backends = 1,
             .backup_before_write = true,
             .dry_run = conf_dry ? true : false,
+            .keep_rfd_conf = bidcos_socket != NULL,     /* rfd cannot open a socket */
         };
         fprintf(stderr, "CONC: --conf-emit%s ...\n",
                 conf_dry ? " (dry-run)" : "");
+        if (cgin.keep_rfd_conf)
+            fprintf(stderr, "CONC: rfd.conf is left as it is, because rfd cannot open a socket\n");
         if (confgen_emit(&cgin) < 0) {
             fprintf(stderr, "CONC: WARN — confgen had errors (continuing).\n");
         }

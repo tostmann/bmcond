@@ -30,8 +30,8 @@
  *
  * HB-RF-USB-2 (CP2102N): GPIO.0 → NPN-Inverter (Q4) → HM_RST_INV → Modul.
  *   Wegen Inverter ist GPIO.0=high ⇔ Modul-Reset asserted (effektiv
- *   active-high aus Chip-Sicht).  WRITE_LATCH 0xFF:0x37E1 mit 2-byte
- *   payload [mask, value].
+ *   active-high aus Chip-Sicht).  Not every board has it that way round; the
+ *   chip's configuration tells, see cp2102n_reset_level().
  *
  * ── LED-Pinout (nur dokumentiert, nicht implementiert) ──
  *
@@ -84,8 +84,17 @@
 #define CP210X_SET_FLOW         0x13
 #define CP210X_SET_BAUDRATE     0x1E
 #define CP210X_VENDOR_SPECIFIC  0xFF
+#define CP210X_READ_CONFIG      0x000E
+#define CP210X_GET_PARTNUM      0x370B
 #define CP210X_WRITE_LATCH      0x37E1
 #define CP210X_REQTYPE_HOST_TO_INTERFACE  0x41
+#define CP210X_REQTYPE_HOST_TO_DEVICE     0x40
+#define CP210X_REQTYPE_DEVICE_TO_HOST     0xC0
+
+#define CP2102N_QFN28           0x20    /* part numbers */
+#define CP2102N_QFN24           0x21
+#define CP2102N_QFN20           0x22
+#define CP2102N_CONFIG_LEN      678
 
 /* FTDI FT232R (HB-RF-USB v1) */
 #define FTDI_SIO_RESET          0x00
@@ -128,7 +137,7 @@ struct usb_radio_quirk {
     unsigned       pid;
     enum chip_kind chip;
     int            reset_pin;          /* -1 = kein Reset-GPIO; sonst Bit-Index am Chip */
-    int            reset_active_high;  /* 0 = drive low to assert reset, 1 = drive high */
+    int            reset_active_high;  /* 0 = drive low to assert reset, 1 = drive high, -1 = ask the chip */
     int            reset_pulse_ms;
     const char    *kind_hint;
 };
@@ -141,12 +150,11 @@ static const struct usb_radio_quirk usb_radio_quirks[] = {
     /* HB-RF-USB v1 — FT232RL, CBUS3 → Modul-RESET (active-low am Modul). */
     { 0x0403, 0x6f70, CHIP_FTDI,     3, 0, 50, "HB-RF-USB"           },
 
-    /* HB-RF-USB-2 — CP2102N, GPIO.0 → Q4-NPN-Inverter → HM_RST_INV → Modul.
-     * Effektiv aus Chip-Sicht: GPIO.0=high asserts reset. */
-    { 0x10c4, 0x8c07, CHIP_CP2102N,  0, 1, 50, "HB-RF-USB-2"         },
-    { 0x10c4, 0x8d81, CHIP_CP2102N,  0, 1, 50, "HB-RF-USB-2 (A.R.)"  },
-    { 0x10c4, 0x8d91, CHIP_CP2102N,  0, 1, 50, "HB-RF-USB-2 (A.R.)"  },
-    { 0x10c4, 0x8e4a, CHIP_CP2102N,  0, 1, 50, "HB-RF-USB-2 (A.R.)"  },
+    /* HB-RF-USB-2 — CP2102N, GPIO.0 → Q4-NPN-Inverter → HM_RST_INV → Modul. */
+    { 0x10c4, 0x8c07, CHIP_CP2102N,  0, -1, 50, "HB-RF-USB-2"        },
+    { 0x10c4, 0x8d81, CHIP_CP2102N,  0, -1, 50, "HB-RF-USB-2 (A.R.)" },
+    { 0x10c4, 0x8d91, CHIP_CP2102N,  0, -1, 50, "HB-RF-USB-2 (A.R.)" },
+    { 0x10c4, 0x8e4a, CHIP_CP2102N,  0, -1, 50, "HB-RF-USB-2 (A.R.)" },
 };
 
 static const struct usb_radio_quirk *quirk_lookup(unsigned vid, unsigned pid)
@@ -233,16 +241,37 @@ static int cp210x_setup(struct usb_priv *p)
     return 0;
 }
 
-/* CP2102N WRITE_LATCH: 2-byte payload [mask, value], pro Bit eines.
- * mask=Bit gesetzt ⇒ wird verändert; value=Bit gesetzt ⇒ neuer State high. */
-static int cp210x_gpio_write(struct usb_priv *p, uint8_t mask, uint8_t value)
+/* mask=Bit gesetzt ⇒ wird verändert; value=Bit gesetzt ⇒ neuer State high.
+ * The CP2102N takes both in wIndex.  Two bytes of data, as the CP2105 wants them,
+ * make it refuse the request. */
+static int cp2102n_gpio_write(struct usb_priv *p, uint8_t mask, uint8_t value)
 {
-    uint8_t data[2] = { mask, value };
     int r = libusb_control_transfer(p->handle,
-        CP210X_REQTYPE_HOST_TO_INTERFACE,
-        CP210X_VENDOR_SPECIFIC, CP210X_WRITE_LATCH, p->iface,
-        data, sizeof(data), 2000);
+        CP210X_REQTYPE_HOST_TO_DEVICE,
+        CP210X_VENDOR_SPECIFIC, CP210X_WRITE_LATCH,
+        (uint16_t)(value << 8 | mask), NULL, 0, 2000);
     return (r < 0) ? -1 : 0;
+}
+
+static bool cp2102n_read(struct usb_priv *p, uint16_t what, uint8_t *buf, uint16_t len)
+{
+    return libusb_control_transfer(p->handle,
+        CP210X_REQTYPE_DEVICE_TO_HOST,
+        CP210X_VENDOR_SPECIFIC, what, 0, buf, len, 2000) == len;
+}
+
+/* The level of GPIO.0 that holds the module in reset: the opposite of the one the pin
+ * has after power-up, which is part of the chip's configuration.  -1 = not known. */
+static int cp2102n_reset_level(struct usb_priv *p)
+{
+    uint8_t part, cfg[CP2102N_CONFIG_LEN];
+    if (!cp2102n_read(p, CP210X_GET_PARTNUM, &part, 1) ||
+        part < CP2102N_QFN28 || part > CP2102N_QFN20 ||
+        !cp2102n_read(p, CP210X_READ_CONFIG, cfg, sizeof(cfg)) ||
+        cfg[2] != 1)                    /* the version of its layout */
+        return -1;
+    bool idle_high = part == CP2102N_QFN20 ? cfg[586] & 0x01 : cfg[587] & 0x08;
+    return !idle_high;
 }
 
 /* ── FTDI setup ─────────────────────────────────────────────────────── */
@@ -346,49 +375,49 @@ static int ftdi_cbus_release(struct usb_priv *p)
 
 /* ── Reset-Pulse (chip-agnostic, dispatch über Quirk) ───────────────── */
 
-static int usb_reset_pulse(struct usb_priv *p)
+/* Returns false if the module may still be held in reset. */
+static bool usb_reset_pulse(struct usb_priv *p)
 {
-    if (!p->quirk || p->quirk->reset_pin < 0) return 0;  /* no-op (HmIP-RFUSB) */
+    if (!p->quirk || p->quirk->reset_pin < 0) return true;  /* no-op (HmIP-RFUSB) */
 
     int pin    = p->quirk->reset_pin;
     int active = p->quirk->reset_active_high;   /* 1 ⇒ high asserts reset */
     int ms     = p->quirk->reset_pulse_ms;
-    int rc     = 0;
+    bool asserted, released;
+
+    if (active < 0) active = cp2102n_reset_level(p);
+    if (active < 0) {
+        /* The wrong level would stop the module for good, and it works without a reset, too. */
+        fprintf(stderr, "USB[%04x:%04x]: the chip does not tell how to reset the module — "
+                "going on without\n", p->vid, p->pid);
+        return true;
+    }
 
     fprintf(stderr, "USB[%04x:%04x]: reset pulse (%s, pin=%d, %s, %d ms)\n",
             p->vid, p->pid, p->quirk->kind_hint, pin,
             active ? "active-high" : "active-low", ms);
 
     if (p->chip == CHIP_FTDI) {
-        /* assert: drive pin to "active" level */
-        if (ftdi_cbus_set(p, pin, active ? 1 : 0) < 0) {
-            fprintf(stderr, "USB[FTDI]: CBUS assert failed\n"); rc = -1;
-        }
+        asserted = ftdi_cbus_set(p, pin, active) == 0;
         usleep(ms * 1000);
-        /* release: drive pin to "idle" level (then exit bitbang) */
-        if (ftdi_cbus_set(p, pin, active ? 0 : 1) < 0) {
-            fprintf(stderr, "USB[FTDI]: CBUS release failed\n"); rc = -1;
-        }
+        /* drive pin to "idle" level, then exit bitbang */
+        ftdi_cbus_set(p, pin, !active);
         usleep(5 * 1000);   /* kurz halten bevor wir bitbang verlassen */
-        if (ftdi_cbus_release(p) < 0) {
-            fprintf(stderr, "USB[FTDI]: CBUS release-mode failed\n"); rc = -1;
-        }
+        released = ftdi_cbus_release(p) == 0;
     } else {
-        /* CP2102N WRITE_LATCH: nur unser Bit anfassen, andere LEDs/GPIOs unverändert */
-        uint8_t mask  = (uint8_t)(1 << pin);
-        uint8_t v_assert  = active ? mask : 0x00;
-        uint8_t v_release = active ? 0x00 : mask;
-        if (cp210x_gpio_write(p, mask, v_assert) < 0) {
-            fprintf(stderr, "USB[CP2102N]: GPIO assert failed\n"); rc = -1;
-        }
+        /* nur unser Bit anfassen, andere LEDs/GPIOs unverändert */
+        uint8_t mask = (uint8_t)(1 << pin);
+        asserted = cp2102n_gpio_write(p, mask, active ? mask : 0x00) == 0;
         usleep(ms * 1000);
-        if (cp210x_gpio_write(p, mask, v_release) < 0) {
-            fprintf(stderr, "USB[CP2102N]: GPIO release failed\n"); rc = -1;
-        }
+        released = cp2102n_gpio_write(p, mask, active ? 0x00 : mask) == 0;
     }
+    if (!asserted || !released)
+        fprintf(stderr, "USB[%04x:%04x]: %s\n", p->vid, p->pid,
+                asserted ? "the module may be stuck in reset" : "the module has not been reset");
+
     /* Modul-Boot-Time abwarten (HM-MOD/RPi-RF-MOD: ~150 ms bis erste Frames) */
     usleep(200 * 1000);
-    return rc;
+    return released || !asserted;
 }
 
 /* ── Endpoint discovery ─────────────────────────────────────────────── */
@@ -653,9 +682,9 @@ static int usb_open_op(struct transport *t)
     }
 
     /* Reset-Pulse falls Quirk vorhanden */
-    if (usb_reset_pulse(p) < 0) {
-        fprintf(stderr, "USB: reset pulse partial failure (continuing)\n");
-        /* nicht-fatal — UART funktioniert auch ohne explizit gepulsten Modul-Reset */
+    if (!usb_reset_pulse(p)) {
+        libusb_release_interface(p->handle, p->iface);
+        goto fail_close;
     }
 
     p->sv_app    = sv[0];

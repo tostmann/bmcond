@@ -52,6 +52,7 @@ enum {
     T_SIGNATURE  = 0x03,
     T_KEY        = 0x04,            /* a new key */
     T_STATUS     = 0x10,
+    T_COMMAND    = 0x11,            /* first byte CA: get ready for new firmware */
     T_WAKE_UP    = 0x12,
     T_CALL       = 0x13,
     T_TIME       = 0x3f,
@@ -134,8 +135,9 @@ enum {
 #define REPLY_REPEAT        3       /* so often if the module refuses it */
 
 #define WAIT_MS             250     /* for a device, after our transmission */
+#define WAIT_AGAIN_MS       350     /* for one whose last answer has come late */
 #define WAIT_UPDATE_MS      1500    /* after a piece of firmware at 100 kbit/s */
-#define ATTEMPTS            4
+#define ATTEMPTS            4       /* or more, see may_go_on() */
 #define ROUND               4       /* bursts in one round of a triple burst */
 #define ROUNDS              3
 #define BURST_STEP_MS       350
@@ -148,9 +150,10 @@ enum {
 #define SILENCE_MS          1000    /* no answer from the module so long after the
                                      * last moment at which one could come */
 #define LISTEN_NORMALLY_MS  250
-#define AWAY_MS             2000    /* so long rfd's telegrams wait for the module */
+#define AWAY_MS             2900    /* so long rfd's telegrams wait for the module */
 #define ORDER_MS            3500    /* rfd waits 4 s for the result, */
 #define TRIPLE_ORDER_MS     11000   /* and 12 s for that of a triple burst */
+#define LAST_MS             2900    /* later than that no additional attempt begins */
 #define SIGNATURE_LATEST_MS 300     /* so long before that our signature is given up: rfd
                                      * would not hear any more what has become of it */
 
@@ -222,6 +225,8 @@ struct peer {
     bool     wake_first;        /* the first wake-up frame has not been sent yet */
     bool     wake_sent;         /* a wake-up frame has been, and no answer has come yet */
     bool     wake_later;        /* its last telegram called for a challenge instead */
+    bool     absent;            /* additional attempts were of no use, and it is still silent */
+    bool     by_burst;          /* rfd has sent it something with a burst */
     struct exchange exchange;
 };
 
@@ -239,6 +244,7 @@ struct planned {
 /* A telegram from rfd. */
 struct order {
     uint8_t  cnt;               /* of the command; the result carries it too */
+    uint64_t accepted;          /* when it came */
     uint8_t  mode;
     uint16_t delay;
     struct telegram tel;
@@ -261,6 +267,11 @@ struct progress {
     uint64_t give_up;           /* rfd does not wait any longer */
     uint32_t serial;            /* tells the orders apart */
     int      sent;              /* how often */
+    int      signatures;        /* how often our signature was */
+    bool     longer;            /* the device has had its time and gets the same once more */
+    bool     usual;             /* there are only the usual attempts */
+    bool     silent;            /* nothing has come from the device, and nothing is known
+                                 * that has kept the module from hearing it */
     int      refused;           /* since it was sent last: the telegram, or our signature */
     int      status;            /* the last refusal */
     bool     fast;              /* sent at 100 kbit/s, and the module still listens there */
@@ -311,6 +322,14 @@ struct bidcos_mac {
     size_t   n_orders;
     struct progress tx;         /* of orders[0] */
     struct planned signature;   /* belongs to it as well */
+
+    /* rfd has this answer, but the module was just sending the same telegram once more, so the
+     * device will answer again.  Until then the next one waits: the device may not hear it yet,
+     * and rfd would take the second answer for the one to it. */
+    struct {
+        struct telegram answer;
+        uint64_t until;
+    } again;
 
     struct planned reply;
     uint64_t signing_until;     /* a device is about to send its signature */
@@ -684,6 +703,7 @@ static uint32_t reply_after(const struct telegram *t)
 static void planned_refused(struct bidcos_mac *m, uint64_t now, enum kind k)
 {
     struct planned *p = planned(m, k);
+    if (k == K_SIGNATURE) m->tx.usual = true;   /* the reason is one that does not pass */
     if (++p->refused > REPLY_REPEAT) planned_over(m, now, k, false);
     else if (transmitting(m)) p->held = true;   /* that is why; there is no point before */
     else try_planned(m, now, k, AT_ONCE);
@@ -745,6 +765,10 @@ static void finish_refused(struct bidcos_mac *m)
 /* The device has not answered, or not as somebody who has the key. */
 static void finish_failed(struct bidcos_mac *m)
 {
+    /* Otherwise every telegram to a device without power would take as long as this one. */
+    struct peer *p = find_peer(m, receiver(&m->orders[0].tel));
+    if (p && m->tx.silent && m->tx.sent > ATTEMPTS && m->tx.state != SENDING
+        && m->orders[0].mode != TRIPLE_BURST) p->absent = true;
     if (m->tx.key < 0) {
         finish(m, R_NO_ANSWER, NULL, 0);
     } else {
@@ -771,15 +795,48 @@ static int attempts(const struct bidcos_mac *m)
     return ATTEMPTS;
 }
 
+/* It has been sent as often as usual and is to be sent once more.  If that does not work,
+ * the result is the one of the attempts before. */
+static bool additional(const struct bidcos_mac *m)
+{
+    return m->tx.sent >= attempts(m) && m->tx.state < LISTENING;
+}
+
+/* May an additional attempt begin at that time?  Another radio system can occupy the
+ * frequency for a second or two, and the module sometimes misses several answers in a row.
+ * The usual attempts take one second, but rfd waits for four.
+ * It is of no use if the device is not there, or if it has asked for our signature each time
+ * and has not accepted it, or if the module will never send that.  Nor if the device has fallen
+ * asleep again and only a burst wakes it: rfd tries that by itself, but not before it has our
+ * result.  Bursts take all the time as it is, a new key is not sent more often than the devices
+ * are used to, and what belongs to an update is up to rfd. */
+static bool may_go_on(struct bidcos_mac *m, uint64_t at)
+{
+    const struct order *o = &m->orders[0];
+    const struct peer *p = find_peer(m, receiver(&o->tel));
+    return p && !p->absent && !p->by_burst && m->tx.signatures < m->tx.sent && !m->tx.usual && !m->fast
+        && o->mode != TRIPLE_BURST && !(o->tel.b[FLAGS] & F_BURST) && o->tel.b[TYPE] != T_KEY
+        && !due(m, at, o->accepted + LAST_MS);
+}
+
 static void attempt_failed(struct bidcos_mac *m, uint64_t now)
 {
-    if (m->tx.sent >= attempts(m)) {
-        finish_failed(m);
-        return;
-    }
     m->tx.state = WAITING;
     m->tx.at = now;
     m->tx.refused = 0;
+}
+
+static void wait_over(struct bidcos_mac *m, uint64_t now)
+{
+    struct progress *x = &m->tx;
+    if (x->sent < attempts(m) || x->longer) {
+        attempt_failed(m, now);
+    } else if (may_go_on(m, x->at + WAIT_MS)) {
+        x->longer = true;
+        x->at += WAIT_MS;
+    } else {
+        finish_failed(m);
+    }
 }
 
 /* All bursts of a round but the first one begin at fixed distances from it. */
@@ -814,6 +871,7 @@ static void order_refused(struct bidcos_mac *m, uint64_t now, int status)
 {
     struct progress *x = &m->tx;
     x->status = status == SILENT ? BUSY : status;
+    x->silent = false;
     x->refused++;
     if (within_round(m) && x->refused >= BURST_REFUSED_MAX) {
         x->sent++;                  /* the next one has its own moment */
@@ -822,7 +880,7 @@ static void order_refused(struct bidcos_mac *m, uint64_t now, int status)
         x->at = now + WAIT_MS;
         return;
     }
-    if (x->refused >= REFUSED_MAX) {
+    if (x->refused >= REFUSED_MAX && !additional(m)) {
         refused_for_good(m, now);
         return;
     }
@@ -890,6 +948,8 @@ static void order_sent(struct bidcos_mac *m, uint64_t now, const uint8_t *p, siz
     }
     x->sent++;
     x->refused = 0;
+    x->longer = false;
+    if (x->fast) x->usual = true;
     if (!expects_answer(&m->orders[0])) {
         finish(m, R_SENT, NULL, 0);
         return;
@@ -904,7 +964,7 @@ static void start_order(struct bidcos_mac *m, uint64_t now)
     uint32_t serial = m->tx.serial + 1;
     uint64_t at = now + o->delay;
     m->tx = (struct progress){
-        .state = WAITING, .at = at, .serial = serial ? serial : 1, .status = BUSY, .key = -1,
+        .state = WAITING, .at = at, .serial = serial ? serial : 1, .status = BUSY, .key = -1, .silent = true,
         .give_up = at + (o->mode == TRIPLE_BURST ? TRIPLE_ORDER_MS : ORDER_MS),
     };
     insert_key(m, &o->tel);
@@ -916,6 +976,10 @@ static bool step_order(struct bidcos_mac *m, uint64_t now)
 {
     struct progress *x = &m->tx;
     if (!m->n_orders) return false;
+    if (x->state == WAITING && additional(m) && !may_go_on(m, now)) {
+        finish_failed(m);
+        return true;
+    }
     if (m->away && due(m, now, m->away_until)) {
         finish(m, R_BUSY, NULL, 0);     /* the module may never come back */
         return true;
@@ -929,7 +993,8 @@ static bool step_order(struct bidcos_mac *m, uint64_t now)
         return true;
     }
     if (due(m, now, x->give_up)) {
-        if (x->refused || !x->sent) finish_refused(m);
+        if (m->away) finish(m, R_BUSY, NULL, 0);
+        else if (!x->sent || (x->refused && !additional(m))) finish_refused(m);
         else finish_failed(m);
         return true;
     }
@@ -938,7 +1003,8 @@ static bool step_order(struct bidcos_mac *m, uint64_t now)
     case PUT_OFF:
         /* Not into a reply, nor into the signature of a device. */
         if (m->away || !due(m, now, x->at) || transmitting(m) || m->reply.wanted ||
-            pending(m, K_LISTEN) || !(signature_first(m) || due(m, now, m->signing_until)))
+            pending(m, K_LISTEN) || !due(m, now, m->again.until) ||
+            !(signature_first(m) || due(m, now, m->signing_until)))
             return false;
         if (x->state == WAITING) {
             send_order(m, now);
@@ -951,7 +1017,7 @@ static bool step_order(struct bidcos_mac *m, uint64_t now)
     case SIGNED:
     case CHECKING:
         if (!due(m, now, x->at)) return false;
-        attempt_failed(m, now);
+        wait_over(m, now);
         return true;
     default:
         return false;
@@ -1000,6 +1066,25 @@ static void check_proof(struct bidcos_mac *m, uint64_t now, const struct receive
     listen_normally(m, now);
 }
 
+static bool same_telegram(const struct telegram *a, const struct telegram *b)
+{
+    return a->len == b->len && a->b[COUNTER] == b->b[COUNTER]
+        && !((a->b[FLAGS] ^ b->b[FLAGS]) & ~F_REPEATED)
+        && memcmp(a->b + TYPE, b->b + TYPE, a->len - TYPE) == 0;
+}
+
+/* Is it the second answer?  rfd knows that already.  But it gets the parts of a list, which
+ * all have the same counter. */
+static bool answered_again(struct bidcos_mac *m, uint64_t now, const struct received *r)
+{
+    const struct telegram *t = &m->again.answer;
+    if (now >= m->again.until || !r->to_us || sender(&r->tel) != sender(t)
+        || r->tel.b[COUNTER] != t->b[COUNTER])
+        return false;
+    if (!pending(m, K_ORDER)) m->again.until = 0;
+    return r->tel.b[TYPE] == T_ACK || same_telegram(&r->tel, t);
+}
+
 /* Has the telegram to do with the order in progress? */
 enum relation {
     UNRELATED,                      /* or too late: rfd gets it as an event */
@@ -1011,9 +1096,22 @@ static enum relation relate(struct bidcos_mac *m, uint64_t now, const struct rec
                             const struct peer *p)
 {
     uint8_t type = r->tel.b[TYPE];
+    if (answered_again(m, now, r)) return RELATED;
     if (!is_answer(m, r) || (type == T_SIGNATURE && p && p->sign)) return UNRELATED;
 
     switch (m->tx.state) {
+    case WAITING:
+    case SENDING:
+        /* Late, but it is the answer.  rfd would take it for that even as an event, and all
+         * further attempts would only be in the way of what it sends next. */
+        if (!m->tx.sent || m->tx.fast || is_challenge(&r->tel) || r->to_sign) return UNRELATED;
+        if (m->tx.state == SENDING) {
+            m->again.answer = r->tel;
+            m->again.until = m->cmd[K_ORDER].until;
+        }
+        if (m->tx.key < 0) finish_answered(m, R_ANSWERED, 0x00, r, r->tel.len);
+        else check_proof(m, now, r);
+        return RELATED;
     case LISTENING:
         if (is_challenge(&r->tel)) {
             sign_order(m, now, r);
@@ -1028,7 +1126,9 @@ static enum relation relate(struct bidcos_mac *m, uint64_t now, const struct rec
         }
         return RELATED;
     case SIGNED:
-        check_proof(m, now, r);
+        /* So late a challenge is not the reaction to our signature any more. */
+        if (m->tx.longer && is_challenge(&r->tel)) sign_order(m, now, r);
+        else check_proof(m, now, r);
         return RELATED;
     case SIGNING:                   /* the challenge once more, through a repeater */
     case PUT_OFF:
@@ -1054,6 +1154,8 @@ static void planned_over(struct bidcos_mac *m, uint64_t now, enum kind k, bool s
         m->tx.state = SIGNED;
         m->tx.at = now + WAIT_MS;
         m->tx.refused = 0;
+        m->tx.longer = false;
+        m->tx.signatures++;
     }
     /* Without a challenge the device will not sign its answer. */
     if (k == K_REPLY && !sent && m->tx.state == CHECKING && is_challenge(&p->tel)
@@ -1119,13 +1221,6 @@ static void wake_up(struct bidcos_mac *m, uint64_t now, const struct received *r
 }
 
 /* ─── a device has to sign ───────────────────────────────────────────── */
-
-static bool same_telegram(const struct telegram *a, const struct telegram *b)
-{
-    return a->len == b->len && a->b[COUNTER] == b->b[COUNTER]
-        && !((a->b[FLAGS] ^ b->b[FLAGS]) & ~F_REPEATED)
-        && memcmp(a->b + TYPE, b->b + TYPE, a->len - TYPE) == 0;
-}
 
 static void challenge(struct bidcos_mac *m, uint64_t now, const struct received *r, struct peer *p)
 {
@@ -1237,12 +1332,14 @@ static void on_telegram(struct bidcos_mac *m, uint64_t now, struct received *r)
 {
     struct peer *p = find_peer(m, sender(&r->tel));
     r->to_us = m->own && receiver(&r->tel) == m->own;
+    if (m->n_orders && receiver(&m->orders[0].tel) == sender(&r->tel)) m->tx.silent = false;
     if (p) {
         r->to_sign = r->to_us && r->tel.b[FLAGS] & F_BIDI && must_sign(p, &r->tel);
         r->woken = p->wake_sent;
         r->asks = r->tel.b[FLAGS] & F_LISTENING || p->wake_later;
         p->wake_sent = false;
         if (r->tel.b[TYPE] != T_ACK) p->wake_later = r->to_sign;
+        p->absent = false;
     }
 
     enum relation rel = relate(m, now, r, p);
@@ -1292,7 +1389,13 @@ static uint32_t number(const uint8_t *p, size_t n, size_t at, size_t size)
     return v;
 }
 
-static void on_send(struct bidcos_mac *m, uint8_t cnt, const uint8_t *p, size_t n)
+/* rfd sends that with a burst, which says nothing about the device. */
+static bool begins_update(const struct telegram *t)
+{
+    return t->b[TYPE] == T_COMMAND && payload(t, 0) == T_UPDATE;
+}
+
+static void on_send(struct bidcos_mac *m, uint64_t now, uint8_t cnt, const uint8_t *p, size_t n)
 {
     size_t len = n > 3 ? n - 3 : 0;
     if (len < TELEGRAM_MIN || len > ORDER_MAX) {
@@ -1305,10 +1408,13 @@ static void on_send(struct bidcos_mac *m, uint8_t cnt, const uint8_t *p, size_t 
     }
     struct order *o = &m->orders[m->n_orders++];
     o->cnt = cnt;
+    o->accepted = now;
     o->delay = (uint16_t)number(p, n, 0, 2);
     o->mode = p[2];
     o->tel.len = len;
     memcpy(o->tel.b, p + 3, len);
+    struct peer *q = find_peer(m, receiver(&o->tel));
+    if (q && o->tel.b[FLAGS] & F_BURST && !begins_update(&o->tel)) q->by_burst = true;
 }
 
 static void on_key(struct bidcos_mac *m, int slot, const uint8_t *p, size_t n)
@@ -1410,12 +1516,13 @@ static bool version_known(const struct bidcos_mac *m)
 }
 
 /* p, n: what follows the command byte. */
-static void on_bidcos_command(struct bidcos_mac *m, uint8_t cnt, uint8_t cmd, const uint8_t *p, size_t n)
+static void on_bidcos_command(struct bidcos_mac *m, uint64_t now, uint8_t cnt, uint8_t cmd,
+                              const uint8_t *p, size_t n)
 {
     switch (cmd) {
     case 0x00: m->own = number(p, n, 0, 3); break;
     case 0x01: answer_address(m, cnt, m->own); return;
-    case 0x02: on_send(m, cnt, p, n); return;
+    case 0x02: on_send(m, now, cnt, p, n); return;
     case 0x03: on_key(m, KEY_CURRENT, p, n); break;
     case 0x06: on_add_peer(m, cnt, p, n); return;
     case 0x07: on_remove_peer(m, cnt, p, n); return;
@@ -1512,8 +1619,9 @@ static void interrupted(struct bidcos_mac *m, uint64_t now)
     for (int k = 0; k < KINDS; ++k) m->cmd[k].id = -1;
     for (size_t i = 0; i < m->n_peers; ++i) m->peers[i].exchange.id = -1;
     m->reply.wanted = m->signature.wanted = false;
-    m->signing_until = 0;
+    m->signing_until = m->again.until = 0;
     m->tx.round = false;                        /* its clock has started again */
+    m->tx.silent = false;
     if (m->tx.state == SENDING) m->tx.state = WAITING;
     else if (m->tx.state > SENDING) attempt_failed(m, now);
 }
@@ -1527,7 +1635,10 @@ static void on_answer(struct bidcos_mac *m, uint64_t now, enum kind k, int statu
         on_module_told(m, now, status, p, n);
         break;
     case K_ORDER:
-        if (m->tx.state != SENDING) break;      /* the one it was for is gone */
+        if (m->tx.state != SENDING) {           /* the one it was for is gone */
+            if (now < m->again.until) m->again.until = status == DONE ? now + WAIT_AGAIN_MS : 0;
+            break;
+        }
         if (status == DONE) order_sent(m, now, p, n);
         else order_refused(m, now, status);
         break;
@@ -1679,7 +1790,7 @@ void bidcos_mac_rfd_frame(struct bidcos_mac *m, uint64_t now, uint8_t dst, uint8
 {
     if (!m->rfd || !n) return;
     if (dst == DST_SYSTEM) on_system_command(m, now, cnt, p[0], p + 1, n - 1);
-    if (dst == DST_BIDCOS) on_bidcos_command(m, cnt, p[0], p + 1, n - 1);
+    if (dst == DST_BIDCOS) on_bidcos_command(m, now, cnt, p[0], p + 1, n - 1);
     run(m, now);
 }
 

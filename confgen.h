@@ -56,6 +56,7 @@ typedef struct {
     const char                *path_bmcd_json;        /* default /var/run/bmcd-config.json */
     bool                       backup_before_write;   /* default true */
     bool                       dry_run;               /* nur loggen, nicht schreiben */
+    bool                       keep_rfd_conf;         /* rfd cannot open the port, leave its file alone */
 } confgen_input_t;
 
 /* Schreibt alle Konfigs. Returns: 0 ok, -1 wenn ≥1 File fehlgeschlagen

@@ -284,7 +284,53 @@ static int boot_send_change_app(int fd, struct boot_state *bs, uint8_t cnt, uint
  * Frames im RE-Test nach ~700-900ms verloren. */
 #define BOOT_MAX_PROBES        6   /* 3× COMMON_IDENTIFY + 3× OS_GET_APP */
 #define BOOT_PROBE_TIMEOUT_MS  1500
-_Static_assert(BOOT_MAX_PROBES + 3 /* 2× CHANGE_APP, COMMON_IDENTIFY */ <= RADIO_START_COUNTERS, "too many");
+#define BOOT_START_COMMANDS    3   /* 2× CHANGE_APP, COMMON_IDENTIFY */
+_Static_assert(BOOT_MAX_PROBES + BOOT_START_COMMANDS <= RADIO_START_COUNTERS, "too many");
+
+/* The module is in its bootloader: make it start its application.  Returns 0 if
+ * it has said what it is running after that; it can be the bootloader again. */
+static int boot_start(int fd, hmu_decoder_t *dec, struct boot_state *bs, uint8_t *cnt)
+{
+    /* Layer wählen je nach welchem dst den BL-Tag geliefert hat:
+     *   OS-Layer-Reply  → Co_CPU_BL:   OS-CHANGE_APP
+     *   COMMON-Reply    → HMIP_TRX_Bl: COMMON-CHANGE_APP
+     * Default-Fallback (kein bl_dst gesetzt) = COMMON, weil ältere
+     * bmcd-Versionen das immer so machten. */
+    uint8_t change_dst = (bs->bl_dst == HMU_DST_OS) ? HMU_DST_OS : HMU_DST_COMMON;
+    const char *layer  = (change_dst == HMU_DST_OS) ? "OS" : "COMMON";
+    fprintf(stderr, "RADIO[dualcopro]: TX %s-CHANGE_APP cnt=%d (BL via dst=0x%02x)\n",
+            layer, *cnt, bs->bl_dst);
+    if (boot_send_change_app(fd, bs, (*cnt)++, change_dst) < 0) {
+        fprintf(stderr, "RADIO[dualcopro]: CHANGE_APP TX failed\n");
+        return -1;
+    }
+    int rc = boot_wait_frame(fd, dec, bs, BOOT_PROBE_TIMEOUT_MS);
+    /* Not a hello, but the late answer to a question from before.  There may be
+     * one to each of them. */
+    for (int i = 0; i < BOOT_MAX_PROBES && rc == 0 && bs->got == BOOT_BL && !bs->event_len; ++i)
+        rc = boot_wait_frame(fd, dec, bs, BOOT_PROBE_TIMEOUT_MS);
+    if (rc == 0) return 0;
+
+    /* Erste Variante stumm — anderen Layer als Fallback probieren.
+     * Kein Modul der Welt kennt beide gleichzeitig, also die Stille
+     * der einen Variante ist erwartbar wenn wir am Tag falsch lagen. */
+    uint8_t alt_dst = (change_dst == HMU_DST_OS) ? HMU_DST_COMMON : HMU_DST_OS;
+    const char *alt_layer = (alt_dst == HMU_DST_OS) ? "OS" : "COMMON";
+    fprintf(stderr, "RADIO[dualcopro]: keine Antwort — Fallback TX %s-CHANGE_APP cnt=%d\n",
+            alt_layer, *cnt);
+    if (boot_send_change_app(fd, bs, (*cnt)++, alt_dst) < 0) {
+        fprintf(stderr, "RADIO[dualcopro]: CHANGE_APP fallback TX failed\n");
+        return -1;
+    }
+    /* It may have been started all the same, then it refuses this one. */
+    if (boot_wait_frame(fd, dec, bs, BOOT_PROBE_TIMEOUT_MS) < 0
+        && (boot_send_common_identify(fd, bs, (*cnt)++) < 0
+            || boot_wait_frame(fd, dec, bs, BOOT_PROBE_TIMEOUT_MS) < 0)) {
+        fprintf(stderr, "RADIO[dualcopro]: keine Push-Bestätigung\n");
+        return -1;
+    }
+    return 0;
+}
 
 int radio_dualcopro_boot_to_app(int fd, char *app_tag_out, size_t app_tag_cap)
 {
@@ -302,7 +348,15 @@ int radio_dualcopro_start_app(int fd, int settle_ms, uint8_t ask_first,
     hmu_decoder_init(&dec, boot_on_frame, &bs);
     if (ev) memset(ev, 0, sizeof(*ev));
 
-    if (settle_ms > 0) boot_drain(fd, settle_ms, NULL);
+    if (settle_ms > 0) {
+        /* What it says meanwhile can be left over from before the connection, so
+         * it is asked all the same.  But the bootloader of the HM-MOD-RPI-PCB
+         * does not answer the usual first question, and waiting for that would
+         * cost 1.5 s after every reset of the USB adapter. */
+        boot_drain(fd, settle_ms, &dec);
+        if (bs.got == BOOT_BL) ask_first = bs.bl_dst;
+        bs.refused_os = 0;
+    }
 
     /* Take turns: COMMON_IDENTIFY is understood by every application and by the
      * bootloader of the HmIP-RFUSB, OS_GET_APP by the one of the
@@ -339,56 +393,27 @@ int radio_dualcopro_start_app(int fd, int settle_ms, uint8_t ask_first,
     if (ev) memcpy(ev->found, bs.app_tag, sizeof(ev->found));
     cnt++;
 
-    if (bs.got == BOOT_BL) {
-        /* Layer wählen je nach welchem dst den BL-Tag geliefert hat:
-         *   OS-Layer-Reply  → Co_CPU_BL:   OS-CHANGE_APP
-         *   COMMON-Reply    → HMIP_TRX_Bl: COMMON-CHANGE_APP
-         * Default-Fallback (kein bl_dst gesetzt) = COMMON, weil ältere
-         * bmcd-Versionen das immer so machten. */
+    if (bs.got != BOOT_BL && bs.got != BOOT_APP) {
+        fprintf(stderr, "RADIO[dualcopro]: unerwarteter App-Tag, abort\n");
+        return -1;
+    }
+    /* It may be reset once more meanwhile: the bootloader says hello again and has
+     * not seen our command.  So as often as there are counters left. */
+    while (bs.got == BOOT_BL && cnt + BOOT_START_COMMANDS <= RADIO_START_COUNTERS) {
         if (ev) ev->started = 1;
-        uint8_t change_dst = (bs.bl_dst == HMU_DST_OS) ? HMU_DST_OS : HMU_DST_COMMON;
-        const char *layer  = (change_dst == HMU_DST_OS) ? "OS" : "COMMON";
-        fprintf(stderr, "RADIO[dualcopro]: TX %s-CHANGE_APP cnt=%d (BL via dst=0x%02x)\n",
-                layer, cnt, bs.bl_dst);
-        if (boot_send_change_app(fd, &bs, cnt, change_dst) < 0) {
-            fprintf(stderr, "RADIO[dualcopro]: CHANGE_APP TX failed\n");
-            return -1;
-        }
-        if (boot_wait_frame(fd, &dec, &bs, 1500) < 0) {
-            /* Erste Variante stumm — anderen Layer als Fallback probieren.
-             * Kein Modul der Welt kennt beide gleichzeitig, also die Stille
-             * der einen Variante ist erwartbar wenn wir am Tag falsch lagen. */
-            uint8_t alt_dst = (change_dst == HMU_DST_OS) ? HMU_DST_COMMON : HMU_DST_OS;
-            const char *alt_layer = (alt_dst == HMU_DST_OS) ? "OS" : "COMMON";
-            cnt++;
-            fprintf(stderr, "RADIO[dualcopro]: keine Antwort — Fallback TX %s-CHANGE_APP cnt=%d\n",
-                    alt_layer, cnt);
-            if (boot_send_change_app(fd, &bs, cnt, alt_dst) < 0) {
-                fprintf(stderr, "RADIO[dualcopro]: CHANGE_APP fallback TX failed\n");
-                return -1;
-            }
-            /* It may have been started all the same, then it refuses this one. */
-            if (boot_wait_frame(fd, &dec, &bs, 1500) < 0
-                && (boot_send_common_identify(fd, &bs, ++cnt) < 0
-                    || boot_wait_frame(fd, &dec, &bs, BOOT_PROBE_TIMEOUT_MS) < 0)) {
-                fprintf(stderr, "RADIO[dualcopro]: keine Push-Bestätigung\n");
-                return -1;
-            }
-        }
+        if (boot_start(fd, &dec, &bs, &cnt) < 0) return -1;
         fprintf(stderr, "RADIO[dualcopro]: Push-Bestätigung: '%s'\n", bs.app_tag);
-        if (ev && bs.got == BOOT_APP) {
+        if (bs.got != BOOT_APP) continue;
+        if (ev) {
             ev->len = bs.event_len;
             memcpy(ev->frame, bs.event, bs.event_len);
         }
         struct boot_state now = bs;
         boot_drain(fd, 100, &dec);
-        if (now.got == BOOT_APP && bs.got == BOOT_BL)
+        if (bs.got == BOOT_BL)
             fprintf(stderr, "RADIO[dualcopro]: module was reset again\n");
         else
             bs = now;           /* the rest does not matter */
-    } else if (bs.got != BOOT_APP) {
-        fprintf(stderr, "RADIO[dualcopro]: unerwarteter App-Tag, abort\n");
-        return -1;
     }
 
     if (app_tag_out && app_tag_cap > 0) {

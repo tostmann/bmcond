@@ -18,7 +18,6 @@
 #include <string.h>
 #include <sys/random.h>
 #include <time.h>
-#include <unistd.h>
 
 #define NO_CLIENT_POLL_MS   50      /* nothing reports an open(), so look */
 #define ANSWER_MS           800     /* our own questions to the module */
@@ -74,7 +73,7 @@ struct waiting {                /* command of HMIPServer to the adapter */
 
 struct direct {
     struct direct_cfg cfg;
-    struct port       bidcos, hmip;         /* master_fd = -1: not wanted */
+    struct port       bidcos, hmip;         /* not open: not wanted */
     hmu_decoder_t     from_module, from_rfd, from_hmip;
     struct bidcos_mac *mac;                 /* NULL without --bidcos */
 
@@ -201,7 +200,7 @@ static void start_bidcos(struct direct *d)
  * HMIPServer's; for the version see own_answer(). */
 static bool counter_unknown(const struct direct *d)
 {
-    return d->has_hmip && d->hmip.master_fd >= 0 && d->last[HMU_DST_HMIP].sent < 0;
+    return d->has_hmip && d->hmip.open && d->last[HMU_DST_HMIP].sent < 0;
 }
 
 /* What has to be known about the module before the servers may use it, one
@@ -541,21 +540,22 @@ static void look_for_clients(struct direct *d)
         hmip_setup_reset(&d->setup);
     }
     link_note_ports(d->mac ? d->bidcos.client : -1,
-                    d->hmip.master_fd >= 0 ? d->hmip.client : -1);
+                    d->hmip.open ? d->hmip.client : -1);
 }
 
 static void serve(struct direct *d, struct port *port, hmu_decoder_t *dec, short revents)
 {
+    if (!port->client) return;              /* one wants to get in, see look_for_clients() */
     if (revents & POLLOUT) port_flush(port);
     if (!(revents & ~POLLOUT)) return;
 
     uint8_t buf[2048];
-    ssize_t n = read(port->master_fd, buf, sizeof(buf));
+    ssize_t n = port_read(port, buf, sizeof(buf), revents);
     if (n > 0) {
         hmu_decoder_feed(dec, buf, (size_t)n);
         return;
     }
-    if (revents & POLLHUP) {
+    if (n < 0) {
         port_client_left(port);
         if (port == &d->bidcos) {
             bidcos_mac_rfd_closed(d->mac, now_ms());
@@ -567,12 +567,6 @@ static void serve(struct direct *d, struct port *port, hmu_decoder_t *dec, short
                 if (d->req[i].owner == HMIP) d->req[i].owner = NOBODY;
         }
     }
-}
-
-static struct pollfd port_pollfd(const struct port *p)
-{
-    return (struct pollfd){ .fd = p->client ? p->master_fd : -1,
-                            .events = (short)(POLLIN | (p->queued ? POLLOUT : 0)) };
 }
 
 /* ─── interface ──────────────────────────────────────────────────────── */
@@ -644,8 +638,7 @@ static bool does_hmip(const char *tag)
 
 bool direct_can_serve(const struct direct *d, const char *tag)
 {
-    return (d->bidcos.master_fd >= 0 && does_bidcos(tag))
-        || (d->hmip.master_fd   >= 0 && does_hmip(tag));
+    return (d->bidcos.open && does_bidcos(tag)) || (d->hmip.open && does_hmip(tag));
 }
 
 void direct_module_up(struct direct *d, const char *tag, bool restarted)
@@ -669,16 +662,19 @@ bool direct_ready(const struct direct *d)
 }
 
 /* Let the server in, if the module's firmware can serve it at all. */
-static void offer(struct port *p, bool can, const char *protocol)
+static int offer(struct port *p, bool can, const char *protocol)
 {
-    if (p->master_fd < 0) return;
+    if (!p->open) return 0;
     if (!can) {
         fprintf(stderr, "%s: this module's firmware does not do %s\n", p->tag, protocol);
-        return;
+        return 0;
     }
-    if (p->published) return;
-    port_publish(p);
-    fprintf(stderr, "%s: PTY %s <- %s\n", p->tag, p->link_path, p->slave_name);
+    if (p->published) return 0;
+    if (port_publish(p) < 0) return -1;
+    const char *sock = port_socket_path(p->link_path);
+    if (sock) fprintf(stderr, "%s: listening on %s\n", p->tag, sock);
+    else      fprintf(stderr, "%s: PTY %s <- %s\n", p->tag, p->link_path, p->slave_name);
+    return 0;
 }
 
 /* Make HMIPServer set the module up (again).  Until it has got the SGTIN it waits
@@ -693,16 +689,17 @@ static void hmip_start_over(struct direct *d)
         hmip_started(d, HMIP_TAG_APP);
 }
 
-void direct_begin(struct direct *d)
+int direct_begin(struct direct *d)
 {
-    offer(&d->bidcos, d->has_bidcos, "BidCoS");
-    offer(&d->hmip, d->has_hmip, "HomeMatic IP");
+    if (offer(&d->bidcos, d->has_bidcos, "BidCoS") < 0
+        || offer(&d->hmip, d->has_hmip, "HomeMatic IP") < 0) return -1;
     if (d->hmip.client && (d->hmip_restart || hmip_setup_question(&d->setup))) {
         fprintf(stderr, "hmip: HMIPServer has to set the module up%s\n", d->hmip_restart ? " again" : "");
         hmip_setup_begins(&d->setup, now_ms());
         hmip_start_over(d);
     }
     d->hmip_restart = false;
+    return 0;
 }
 
 void direct_from_module(struct direct *d, const uint8_t *buf, size_t n)
@@ -761,8 +758,7 @@ int direct_poll(struct direct *d, int module_fd, int timeout_ms)
     if (own_due(d) < due) due = own_due(d);
     if (direct_ready(d) && hmip_setup_due(&d->setup) < due) due = hmip_setup_due(&d->setup);
     int wait = due > now ? (int)(due - now) : 0;
-    if (((d->bidcos.published && !d->bidcos.client) || (d->hmip.published && !d->hmip.client))
-        && wait > NO_CLIENT_POLL_MS)
+    if ((port_has_to_look(&d->bidcos) || port_has_to_look(&d->hmip)) && wait > NO_CLIENT_POLL_MS)
         wait = NO_CLIENT_POLL_MS;
 
     struct pollfd pfd[3] = {

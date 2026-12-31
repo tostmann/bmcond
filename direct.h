@@ -5,6 +5,8 @@
  *                                  ├── bmcond ── transport ── module
  *   HMIPServer ── PTY (--hmip) ────┘
  *
+ * Each of the two PTYs can also be a Unix socket, see port.h.
+ *
  * HMIPServer speaks the module's own protocol, so its commands are passed on.
  * They only get a counter of ours, because two parties share the module, and
  * what would disturb the other one is answered here.  rfd expects a different
@@ -25,8 +27,8 @@
 struct direct;
 
 struct direct_cfg {
-    const char *bidcos_path;    /* symlink for rfd, NULL = no such port */
-    const char *hmip_path;      /* symlink for HMIPServer, NULL = no such port */
+    const char *bidcos_path;    /* for rfd, NULL = no such port */
+    const char *hmip_path;      /* for HMIPServer, NULL = no such port */
     int         verbose;        /* 1 = -v, 2 = -V */
 
     /* Hand a complete frame to the module.  Returns -1 if it was lost. */
@@ -34,7 +36,7 @@ struct direct_cfg {
     void       *ctx;
 };
 
-/* Opens the ports, but does not create the symlinks yet. */
+/* Opens the ports, but nobody finds them yet. */
 struct direct *direct_new(const struct direct_cfg *cfg);
 void direct_free(struct direct *d);
 
@@ -43,10 +45,11 @@ bool direct_can_serve(const struct direct *d, const char *tag);
 
 /* The module's application `tag` is running.  restarted: it has forgotten what
  * it was told.  bmcond then asks the module for a few things; as soon as
- * direct_ready() returns true, call direct_begin() to let the servers in. */
+ * direct_ready() returns true, call direct_begin() to let the servers in.  That
+ * returns -1 if one of them has no way to get in. */
 void direct_module_up(struct direct *d, const char *tag, bool restarted);
 bool direct_ready(const struct direct *d);
-void direct_begin(struct direct *d);
+int  direct_begin(struct direct *d);
 
 /* The module cannot be reached, or it was reset.  May be called repeatedly. */
 void direct_module_down(struct direct *d);

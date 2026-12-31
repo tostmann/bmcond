@@ -299,7 +299,7 @@ int confgen_emit(const confgen_input_t *in)
 {
     if (!in) { errno = EINVAL; return -1; }
     int rc = 0;
-    if (emit_rfd_conf(in)  < 0) rc = -1;
+    if (!in->keep_rfd_conf && emit_rfd_conf(in) < 0) rc = -1;
     if (emit_bmcd_json(in) < 0) rc = -1;
     return rc;
 }

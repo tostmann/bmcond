@@ -186,12 +186,25 @@ an outage or a restart of the module.  If `bmcond` itself is restarted,
 `rfd` and `HMIPServer` have to be restarted too.
 
 While the module cannot be used, `rfd` still gets an answer to each of
-its telegrams: they wait for the module for up to 2 seconds, a little
+its telegrams: they wait for the module for up to 3 seconds, a little
 longer if it is just coming back, and are then reported as failed.
 `bmcond` does not send them after that.  Only a telegram that was already
 on its way when the connection stalled cannot be called back.  It is
 reported as failed, but may still be transmitted once when the connection
 works again.
+
+If a device does not answer, `bmcond` goes on repeating the telegram for
+almost three seconds.  `multimacd` stops after 1.1 seconds.  With that
+timing a few commands were lost in my tests; `rfd` waits for four seconds
+anyway.  In some cases there are only the usual four attempts, in
+particular:
+
+- The device has not answered at all the last time.  As soon as it is
+  heard again, it gets the longer time again.
+- `rfd` wakes the device up with a burst, as it does with the radiator
+  thermostat HM-CC-RT-DN.  If such a device does not answer, `rfd` sends
+  the telegram again with a burst, but only when `bmcond` has given up.
+- The telegram carries a new key or belongs to a firmware update.
 
 A module that stops answering is asked again for 15 seconds, because on
 a bad network its answers may only be late.  After that it is reset, as
@@ -199,55 +212,87 @@ far as the transport can do that.
 
 `HMIPServer` keeps the module busy twice for about 5 seconds, 1 and 10
 seconds after it has set it up, even if no HomeMatic IP device is paired.
-In my tests a BidCoS command then took up to 2.3 seconds.
+In my tests a BidCoS command then took up to 3.1 seconds.
+
+### In separate containers
+
+A PTY can only be used in the container that has opened it.  If `rfd` and
+`HMIPServer` run in containers of their own, put `unix:` in front of the
+path.  `bmcond` then opens a Unix socket there, which can be in a volume
+that the containers share:
+
+```sh
+busmatic-concentrator -E 192.168.1.50 \
+    --bidcos=unix:/run/bmcond/bidcos --hmip=unix:/run/bmcond/hmip
+```
+
+`rfd` and `HMIPServer` can only open a serial port, so a program has to
+connect one to the socket in each of their containers.  `socat` can do
+that.  Start it before the server; the path of the PTY is the one in the
+server's configuration:
+
+```sh
+socat PTY,link=/run/bidcos,raw,echo=0,wait-slave UNIX-CONNECT:/run/bmcond/bidcos &
+```
+
+- The sockets appear when the module is ready, so start `socat` when the
+  path is there.  They stay while the module is away.
+- `socat` ends when `bmcond` ends.  The server has to be restarted then,
+  as with a PTY: let its container end too, and have it restarted.
+- `ComPortFile` in `rfd.conf` is the path of the PTY that `socat` makes.
+  `-C` leaves `rfd.conf` as it is in this case.
+- Each socket takes one client at a time.  The next one waits until the
+  first has gone.
+- Only a user who may write to the socket can connect.  `bmcond` creates it
+  with its umask; with the usual 022 that is the same user, or root.
+- A socket left over from a `bmcond` that was killed is removed at the
+  start.  If somebody is still listening on it, or if there is any other
+  file, `bmcond` says so and ends.
 
 ### What has been tested
 
 At an HM-MOD-RPI-PCB in an HB-RF-USB on a Raspberry Pi 5, with a BidCoS
 switching plug (HM-LC-Sw1-Pl-2), `rfd` 2.7.2 and `HMIPServer` 1.5.3 on
-one `bmcond`, all in one container without root rights:
+one `bmcond`, without root rights:
 
-- 50 of 50 commands without a signature switched the plug (159 ms in the
-  median), and 49 of 50 signed ones (417 ms).  The plug did not answer
-  the signature of the other one, nor three repeats of the command.
-  Another receiver nearby heard all of these, and no answer either.
-  20 of 20 reports of the plug itself arrived.
-- Six resets of the module, with a signed command every 0.7 seconds:
-  none of the 263 commands was lost.  The one at the reset took 1.1 to
-  1.7 seconds.
-- 100 USB resets of the adapter by another program: `bmcond` noticed each
-  of them, and the module was ready again after 3 to 5 seconds.  The
-  command that is on its way at that moment is lost.
-- Four restarts of the container, two of them after killing it: the
-  first signed command worked after 4 to 6 seconds, `HMIPServer` was
-  connected after 12 to 14 seconds.
-- Six hours with a signed command every 20 seconds, and in turn a reset
-  of the module or a USB reset every 20 minutes: of 1,593 commands, one
-  was lost at each of the eight USB resets, and one without a
-  disturbance.  The plug answered three of the four attempts for that
-  one, but the module received only the third answer; another receiver
-  nearby heard all three.  The plug did not answer the signature that
-  followed, nor the last attempt, and the other receiver heard nothing
-  either.
-- The same with an earlier build: of 1,587 commands, one was lost at each
-  of the eight USB resets, and one without a disturbance.  The plug did
-  not answer the signature of that one, nor the repeats.  The other
-  receiver heard the signature and two repeats, and no answer either.
-- 20 minutes with this version and a signed command every 6 seconds, while
-  a wideband receiver recorded the channel: 194 of 199 commands got
-  through at once, the other five within a second.  Other HomeMatic IP
-  and MAX! devices were using the same channel.
+- One night, nine hours, with a signed command every 13 seconds, and in
+  turn a reset of the module or a USB reset of the adapter every 20
+  minutes, followed by 25 seconds with a command every 0.7 seconds: none
+  of the 3,380 commands was lost.  The slowest took 3.1 seconds, the
+  median was 0.4 seconds.  Others were using the same channel, and a
+  wideband receiver recorded it: apart from the commands at the 27
+  disturbances, 129 needed more than one attempt, and in 117 of these
+  cases it was only other transmissions on the channel that made that
+  necessary.  For the first four hours everything ran in one container
+  and with an earlier build, after that in three containers, connected
+  through the sockets and `socat`.
+- 50 of 50 commands without and 50 of 50 with a signature, and 20 of 20
+  messages that the plug sent by itself.
+- With the module unable to hear the plug for 0.3 to 2.4 seconds: 36 of 36
+  commands got through, and none of 6 at 2.7 seconds.  With 2026.12.2 it
+  was all of them up to 0.9 seconds, and none from 1.2 seconds on.
+- 80 USB resets of the adapter by another program: the module was ready
+  again after 2.3 to 3.5 seconds.
+- Each of the three containers restarted once: after at most 4.1 seconds
+  the plug had switched again, after at most 10.1 seconds `HMIPServer` was
+  connected again.  When `bmcond` had been killed, both servers were back
+  after 9.5 seconds.  Nobody had to help.
 
-`HMIPServer` alone on `bmcond --hmip`, at the same module: after 21
-disturbances it had set the module up again by itself every time, within
-1.4 seconds after a reset or a standstill of the module, 3.1 seconds
-after a USB reset, 4.4 seconds after the USB port had been switched on
-again, and 9 seconds after a restart of the container.
+A user reports that 26 HomeMatic IP devices work with `--hmip` of 2026.12.2
+at the same type of module ([report](https://github.com/rootless-stack/openccu-lite/issues/6#issuecomment-8235752903)).
+I have not tested HomeMatic IP devices myself.
 
-At an HmIP-RFUSB, with a small test program in place of `HMIPServer`:
-`bmcond --hmip` started the stick from its bootloader.  After each of 43
-USB resets, and after its USB port had been switched off for 2 and for 8
-seconds, the stick answered again within 3.2 seconds.
+`HMIPServer` alone on `bmcond --hmip`, at the same module and with
+2026.12.2: after 21 disturbances it had set the module up again by itself
+every time, within 1.4 seconds after a reset or a standstill of the
+module, 3.1 seconds after a USB reset, 4.4 seconds after the USB port had
+been switched on again, and 9 seconds after a restart of the container.
+
+At an HmIP-RFUSB, also with 2026.12.2 and with a small test program in
+place of `HMIPServer`: `bmcond --hmip` started the stick from its
+bootloader.  After each of 43 USB resets, and after its USB port had been
+switched off for 2 and for 8 seconds, the stick answered again within 3.2
+seconds.
 
 At the same type of module on an HB-RF-ETH box, with an earlier build and
 without a paired device: the module could be used again about 2 seconds
@@ -259,14 +304,15 @@ Against a simulated module:
 
 - `bmcond` and the original `multimacd` got the same input in 204 cases,
   100 of them random sequences, and what they sent to the module and to
-  `rfd` was compared.  In 152 cases it was the same.  In the other 52
+  `rfd` was compared.  In 141 cases it was the same.  In the other 63
   `bmcond` does something differently on purpose, or up to 0.1 seconds
-  later.  One example: if the answer to a signed telegram is lost and the
-  device repeats the telegram, `bmcond` answers again.
+  later.  Two examples: it goes on repeating for longer, and if the answer
+  to a signed telegram is lost and the device repeats the telegram,
+  `bmcond` answers again.
 - Three months of recorded traffic of a real installation were replayed.
   99 % of the 88,618 transmissions were the same, to the byte and in
   time.  The others are intended differences, or something is missing in
-  the recording.  `bmcond` also sent 1,444 transmissions that `multimacd`
+  the recording.  `bmcond` also sent 1,448 transmissions that `multimacd`
   had not sent, nearly all of them to devices that had repeated a signed
   telegram because they had not heard the answer.  In 21 cases
   `multimacd` had answered a device only after it had repeated its
@@ -276,16 +322,18 @@ Against a simulated module:
 - The real `rfd` and `HMIPServer` ran on one `bmcond` at the same time:
   pairing, switching, signed commands, restarts of the module, and
   outages.
+- The same with the three programs in three containers, connected through
+  the sockets and `socat`, in Docker and in Podman 5.4.2 without root
+  rights.  Each container was also restarted and killed.
 - An installation of `rfd` was moved from `multimacd` to `bmcond` and
   back, with the factory key and with a key of its own.  Signed commands
   worked at once, without pairing the device again.
 - Five stalls of a real network link were replayed with their original
   timing, while a stand-in for `rfd` was sending.
 
-Not tested yet: HomeMatic IP devices with `--bidcos` or `--hmip`, `rfd`
-and `HMIPServer` at an HmIP-RFUSB, HB-RF-USB-2 or RPI-RF-MOD with these
-options, other BidCoS devices, in particular battery-powered ones, and
-firmware updates of BidCoS devices.
+Not tested yet: `rfd` and `HMIPServer` at an HmIP-RFUSB, HB-RF-USB-2 or
+RPI-RF-MOD with these options, other BidCoS devices, in particular
+battery-powered ones, and firmware updates of BidCoS devices.
 
 ## HMIPServer without multimacd
 
@@ -311,7 +359,8 @@ and start Java with `-Dgnu.io.rxtx.SerialPorts=/run/raw-uart`.
 
 `--hmip=/run/raw-uart` can be used instead of these two options.
 `bmcond` then also notices when the module has stopped answering, and
-resets it.  This way has not been tested with a HomeMatic IP device yet.
+resets it.  I have not tested this way with a HomeMatic IP device, but a
+user [reports][hmip] that 26 of them work.
 
 The module needs a firmware that knows HomeMatic IP, `DualCoPro_App`.
 An HM-MOD-RPI-PCB may still have its original one, `Co_CPU_App`, which
@@ -432,10 +481,17 @@ has not been tested here with `HMIPServer`, but there is a
 [report from a user][gpio] that it works.
 
 [gpio]: https://github.com/rootless-stack/openccu-lite/issues/6#issuecomment-8187290813
+[hmip]: https://github.com/rootless-stack/openccu-lite/issues/6#issuecomment-8235752903
 
-Not tested yet: more than nine hours without a break, HB-RF-USB-2,
+Up to version 2026.12.2, `bmcond` was not able to reset the module in an
+HB-RF-USB-2.  2026.12.3 sends the reset in the form the chip takes.  I do
+not have such an adapter, so I could only test it with a simulated one.
+If the module is not found after the update, unplug the adapter once, go
+back to 2026.12.2 and please open an issue.
+
+Not tested yet: more than nine hours without a break, a real HB-RF-USB-2,
 RPI-RF-MOD, `HMIPServer` with `--start-app` at an HmIP-RFUSB, pairing
-with `--start-app`, Podman, and rootless containers.
+with `--start-app`, and `HMIPServer` in Podman at a real module.
 
 With `-U`, a normal user needs write access to the device node of the
 stick or adapter, or else `bmcond` reports `not found / no permission`.
